@@ -1,15 +1,7 @@
-## 📝 Description
-<!-- Describe your changes and the goal of this PR -->
+## Changes
 
-## 🎯 Target Branch
-- [ ] `main` (All new features / main development)
-- [ ] `releases/...` (Critical fixes for maintenance branches only)
+<!-- Describe the problem and how this change addresses it. -->
 
-## 📋 PR Status
-- [ ] This PR is **Ready for Review**
-- [ ] This PR is a **Draft / WIP** (testing / work in progress)
-- [ ] All CI tests pass
+## Tests
 
-## 🔄 Backport Request
-- [ ] Feature requires backporting to a release branch after merging to `main`
-- [ ] N/A
+<!-- List the checks you ran and their results. -->

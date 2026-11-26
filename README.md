@@ -52,30 +52,9 @@ curl -i -X PURGE http://127.0.0.1:8080/asset -H 'Host: example.test'
 
 A `202 Accepted` response confirms that the task is durable and its shared rule is published. File processing continues in the background. Use the returned `operation_id` with `/__cache_purge/operations/ID` to check completion.
 
-Releases are source tags. Build the modules against the nginx or OpenResty source and dependencies used by your server. GitHub Actions checks branch updates, pull requests, and `5.*` tags; it does not publish prebuilt modules.
-
-## Upgrading to 5.1.1
-
-Version 5.1.1 changes `cache_purge_operation_headers` to accept literal request header names. Replace its `$http_*` expressions with the corresponding header names:
-
-```nginx
-cache_purge_operation_headers id=X-Cache-Purge-Operation-Id issued_at=X-Cache-Purge-Issued-At;
-```
-
-## Upgrading to 5.1.0
-
-Version 5.1.0 uses `cache_key_*` for both indexing and purge selection. All selectors are scoped to the configured namespace, including URL, prefix, host, and host-TAG. An empty namespace selects only the empty namespace.
-
-- Remove `cache_purge_key_*` directives and configure the corresponding `cache_key_*` components. Use `$cache_key_base` for zone selection and `$cache_key_full` as the native cache key.
-- Rename `cache_purge_tag` to `cache_purge_tags`. Select response or PURGE inputs with locations or `when` blocks.
-- Replace management header-name directives with value expressions. Configure operation inputs with `cache_purge_operation_headers` and incoming/outgoing propagation header names with `cache_purge_propagation_headers`.
-- Rebuild all three modules together. Stop nginx, remove old cache contents and index/state files, then start with empty cache, index, and state paths. A reload is insufficient for this upgrade.
-
-Releases before version 5 also use a different purge interface. Enable each protocol with `*_cache_purge on;` and submit PURGE requests for Delete or Invalidate. Restrict management locations through nginx access controls.
-
 ## Installation
 
-Requires Linux, nginx with HTTP cache support, CMake, a C++17 compiler, and the RocksDB development package. Build the backend libraries first:
+Build the modules from source against the nginx or OpenResty sources and dependencies used by your server. The build requires Linux, nginx HTTP cache support, CMake, a C++17 compiler, and the RocksDB development package. Build the backend libraries first:
 
 ```sh
 module=/path/to/ngx_cache_purge
@@ -90,7 +69,7 @@ The addon links with `-lrocksdb -lstdc++ -lm -pthread` by default. Set `CACHE_PU
 
 Build `ngx_expr_module` statically before this addon in the nginx configure arguments to enable `when` blocks. Use `cache_key_*` to select identity components from variables.
 
-For strict Invalidate handling on nginx 1.31.8, apply the bundled core patch before configuring nginx:
+For strict Invalidate handling, apply the bundled core patch to a compatible nginx source tree before running `configure`:
 
 ```sh
 bash "$module/util/apply-nginx-patches.sh" /path/to/nginx
@@ -516,9 +495,9 @@ A configuration reload (`nginx -s reload`) keeps the master process running and 
 
 Until the index is ready, a cache lookup in a purge-enabled location goes to the origin with cache status `MISS`. The request does not serve stale content or store the response. Locations with purge disabled retain their configured cache behavior.
 
-Once the manager opens the store, it can accept `PURGE` requests and serve operation-status lookups while it restores outstanding rules. `202` confirms that this task is durable and its rule has been published. The capabilities endpoint reports `management_ready` for the store and `ready` for cache hits. New selectors wait if recovery needs the remaining rule capacity. The management timeout remains 10 seconds.
+Once the manager opens the store, it can accept `PURGE` requests and serve operation-status lookups while it restores outstanding rules. `202` confirms that this task is durable and its rule has been published. The capabilities endpoint reports `management_ready` for the store and `ready` for cache hits. New selectors wait if recovery needs the remaining rule capacity. The management timeout is 10 seconds.
 
-Reloads and restarts reuse the persistent index and resume recorded pending tasks. Without native cache-zone persistence, completed Invalidate operations no longer enforce their stricter stale-response restriction after a restart; affected entries follow ordinary nginx stale policy. This applies even after a graceful shutdown. Use native cache-zone persistence together with `cache_purge_state_zone state=...` when both cache state and purge rules must survive an orderly restart.
+Reloads and restarts reuse the persistent index and resume recorded pending tasks. Without native cache-zone persistence, entries covered by completed Invalidate operations follow ordinary nginx stale policy after a restart, including an orderly restart. Use native cache-zone persistence together with `cache_purge_state_zone state=...` when both cache state and purge rules must survive an orderly restart.
 
 Missing-file records are collected in the background, retaining known TAG relationships for propagation. The management API exposes cumulative `index_cleanup.checked`, `index_cleanup.retained`, and `index_cleanup.errors` counters; these counters survive reloads with the same purge zone. Across a stop and start, they are retained when a saved purge zone is restored and otherwise reset.
 
