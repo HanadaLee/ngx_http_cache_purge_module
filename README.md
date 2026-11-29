@@ -258,7 +258,7 @@ proxy_cache_path /var/cache/nginx/content
                  keys_state=/var/lib/nginx/content.zone;
 ```
 
-With the same compatible build, zone sizes, paths, and preserved files, this retains cache state across an orderly restart. A master process killed with `SIGKILL` cannot save a new snapshot. Incompatible snapshots can be discarded, and size or address conflicts can prevent startup; nginx-ext reports these conditions in the error log.
+With the same compatible build, zone sizes, paths, and preserved files, this retains cache state across an orderly restart. A master process killed with `SIGKILL` cannot save a new snapshot. Restoring a snapshot requires a compatible state format and the configured zone size. Cores with snapshot import support rebuild the purge rules at the available address.
 
 ### proxy_cache_purge
 

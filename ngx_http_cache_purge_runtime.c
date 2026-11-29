@@ -776,6 +776,117 @@ ngx_http_cache_purge_state_restore(ngx_http_cache_purge_state_t *state)
 #endif
 
 
+#if (NGX_SHM_ZONE_IMPORT)
+
+ngx_int_t
+ngx_http_cache_purge_state_import(ngx_shm_zone_t *zone,
+    ngx_slab_snapshot_t *snap, uintptr_t root)
+{
+    u_char                          *p;
+    uintptr_t                        head, q, prev;
+    uint64_t                         now;
+    ngx_uint_t                       i, n;
+    ngx_http_cache_purge_job_t       job;
+    ngx_http_cache_purge_rule_t      rule, *out;
+    ngx_http_cache_purge_state_t    *state;
+    ngx_http_cache_purge_shared_t    sh;
+    ngx_http_cache_rocksdb_bytes_t  *fields[4];
+
+    p = ngx_slab_snapshot_at(snap, root, sizeof(sh));
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(&sh, p, sizeof(sh));
+    if (sh.version != NGX_HTTP_CACHE_PURGE_STATE_VERSION
+        || sh.capacity != zone->shm.size / 2
+        || sh.rule_count > NGX_HTTP_CACHE_PURGE_STATE_LIMIT)
+    {
+        return NGX_ERROR;
+    }
+
+    state = zone->data;
+    now = (uint64_t) ngx_time();
+    head = root + offsetof(ngx_http_cache_purge_shared_t, rules);
+    prev = head;
+    q = (uintptr_t) sh.rules.next;
+
+    /* No old process owns a message.  Pending durable jobs are replayed. */
+    for (i = 0; i < sh.rule_count; i++) {
+        if (q == head) {
+            return NGX_ERROR;
+        }
+
+        /* queue is the first member of a rule */
+        p = ngx_slab_snapshot_at(snap, q, sizeof(rule));
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(&rule, p, sizeof(rule));
+        if ((uintptr_t) rule.queue.prev != prev) {
+            return NGX_ERROR;
+        }
+
+        prev = q;
+        q = (uintptr_t) rule.queue.next;
+
+        if (!rule.published || (!rule.local && rule.retain_until <= now)) {
+            continue;
+        }
+
+        if ((ngx_uint_t) rule.select.type > NGX_HTTP_CACHE_PURGE_SELECT_TAG
+            || rule.action > NGX_HTTP_CACHE_PURGE_INVALIDATE)
+        {
+            return NGX_ERROR;
+        }
+
+        ngx_memzero(&job, sizeof(job));
+        ngx_memcpy(job.id, rule.id, sizeof(job.id));
+        job.action = rule.action;
+        job.issued = rule.issued;
+        job.retain_until = rule.retain_until;
+        job.select = rule.select;
+        fields[0] = &job.select.value;
+        fields[1] = &job.select.namespace_value;
+        fields[2] = &job.select.misc;
+        fields[3] = &job.select.host;
+
+        for (n = 0; n < 4; n++) {
+            p = ngx_slab_snapshot_at(snap, (uintptr_t) fields[n]->data,
+                                     fields[n]->len);
+            if (p == NULL) {
+                return NGX_ERROR;
+            }
+
+            fields[n]->data = p;
+        }
+
+        /* The zone is private to master startup until all imports finish. */
+        if (ngx_http_cache_purge_state_reserve(state, &job, &out) != NGX_OK
+            || out->published)
+        {
+            return NGX_ERROR;
+        }
+
+        out->published = 1;
+        state->shared->published++;
+        ngx_http_cache_purge_state_local(state, out, rule.local);
+    }
+
+    if (q != head || (uintptr_t) sh.rules.prev != prev) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(state->shared->cleanup, sh.cleanup, sizeof(sh.cleanup));
+    ngx_http_cache_purge_state_index(state);
+
+    return NGX_OK;
+}
+
+#endif
+
+
 ngx_int_t
 ngx_http_cache_purge_state_init(ngx_shm_zone_t *zone, void *old)
 {
@@ -818,7 +929,7 @@ ngx_http_cache_purge_state_init(ngx_shm_zone_t *zone, void *old)
     state->shared = shared;
 
 #if (NGX_RESTY_SHM_PERSISTENCE)
-    if (old == NULL && zone->restore) {
+    if (old == NULL && zone->shm.exists && zone->restore) {
         ngx_http_cache_purge_state_restore(state);
     }
 #endif

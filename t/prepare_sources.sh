@@ -15,12 +15,12 @@ case "${NGINX_VARIANT:-nginx}" in
         source="https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
         ;;
     nginx-ext)
-        [[ "$NGINX_VERSION" == 1.31.8 ]]
-        revision=a20d23e3ea8ef3f21b510f62e0b38799399b3eff
+        [[ "$NGINX_VERSION" == 1.31.10 ]]
+        revision=de286e8bce88a96a69723c28888a0e668838cba3
         source="https://git.hanada.info/hanada/nginx-ext/-/archive/$revision/nginx-ext-$revision.tar.gz"
         for dependency in \
-            ngx_expr_module:02bfc60f238874bbc42fc769dab6e5e0d75164cf \
-            ngx_http_proxy_filter_module:694245db7bfbf227b82dba2930797aac26929081
+            ngx_expr_module:c7c4d3eb68d7177dfb5c2671256398f3e9d5538e \
+            ngx_http_proxy_filter_module:085df690cd2b798cc714b8a592dad4eec631f80a
         do
             name="${dependency%%:*}"
             commit="${dependency#*:}"
@@ -40,7 +40,12 @@ esac
 sh "$repo/t/download.sh" "$source" "$TEST_SOURCE_DIR/nginx.tar.gz"
 tar --no-same-owner -xzf "$TEST_SOURCE_DIR/nginx.tar.gz" --strip-components=1 -C "$TEST_SOURCE_DIR/nginx"
 if [[ "${NGINX_VARIANT:-nginx}" != nginx ]]; then
-    [[ "$NGINX_VERSION" == 1.31.8 ]]
+    if [[ "$NGINX_VARIANT" == nginx-ext ]]; then
+        patch --batch --forward --fuzz=0 -d "$TEST_SOURCE_DIR/nginx" -p1 \
+            < "$TEST_SOURCE_DIR/ngx_http_proxy_filter_module/patches/nginx-request-builder-1.31.9+.patch"
+    else
+        [[ "$NGINX_VERSION" == 1.31.8 ]]
+    fi
     bash "$repo/util/apply-nginx-patches.sh" "$TEST_SOURCE_DIR/nginx"
 fi
 

@@ -92,6 +92,10 @@ ngx_int_t ngx_http_cache_purge_state_signature(ngx_conf_t *cf,
     ngx_str_t *signature);
 #endif
 ngx_int_t ngx_http_cache_purge_state_init(ngx_shm_zone_t *zone, void *old);
+#if (NGX_SHM_ZONE_IMPORT)
+ngx_int_t ngx_http_cache_purge_state_import(ngx_shm_zone_t *zone,
+    ngx_slab_snapshot_t *snap, uintptr_t root);
+#endif
 ngx_int_t ngx_http_cache_purge_state_enqueue(
     ngx_http_cache_purge_state_t *state, ngx_uint_t type, const void *input,
     ngx_http_cache_purge_message_t **message);

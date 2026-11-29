@@ -20,12 +20,13 @@ if (!$full && $base =~ /^[0-9a-f]{40}$/ && $base !~ /^0+$/) {
 
 my @integration;
 for my $core ('nginx', 'nginx-patched', 'nginx-ext') {
+    my $version = $core eq 'nginx-ext' ? '1.31.10' : '1.31.8';
     push @integration,
-        {name => "$core-static", core => $core, nginx => '1.31.8', sanitize => 'false', cc => 'gcc', cxx => 'g++'},
-        {name => "$core-asan", core => $core, nginx => '1.31.8', sanitize => 'true', cc => 'gcc', cxx => 'g++'};
+        {name => "$core-static", core => $core, nginx => $version, sanitize => 'false', cc => 'gcc', cxx => 'g++'},
+        {name => "$core-asan", core => $core, nginx => $version, sanitize => 'true', cc => 'gcc', cxx => 'g++'};
     if ($full) {
         push @integration,
-            {name => "$core-clang", core => $core, nginx => '1.31.8', sanitize => 'false', cc => 'clang', cxx => 'clang++'};
+            {name => "$core-clang", core => $core, nginx => $version, sanitize => 'false', cc => 'clang', cxx => 'clang++'};
     }
 }
 push @integration,

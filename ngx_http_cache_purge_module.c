@@ -854,6 +854,12 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
         return NGX_CONF_ERROR;
     }
 
+#if (NGX_SHM_ZONE_IMPORT)
+    if (main->zone->state) {
+        main->zone->state->import_zone = ngx_http_cache_purge_state_import;
+    }
+#endif
+
     main->zone->init = ngx_http_cache_purge_state_init;
     main->zone->data = &main->state;
 
