@@ -24,7 +24,7 @@ def main():
                         default=sources / 'ngx_http_proxy_filter_module' if extended else None)
     parser.add_argument('--extension', type=int, choices=(0, 1), default=int(extended))
     parser.add_argument('--state', action='store_true', default=extended,
-                        help='Verify nginx-ext zone persistence and restart recovery')
+                        help='Verify shared memory zone persistence and restart recovery')
     parser.add_argument('--build', type=Path)
     parser.add_argument('--reports', type=Path, required=True)
     parser.add_argument('--jobs', type=int, default=2)

@@ -242,7 +242,7 @@ Allocates shared memory for active rules, queued work, and completion state. The
 
 At most 256 selector slots are available across tasks. Each TAG in a batch consumes one slot; other selectors consume one slot per task. The byte budget can limit admission before that count is reached. Changing the zone name or size requires stopping nginx and starting it again.
 
-The optional `state` parameter saves the zone on an orderly nginx shutdown and restores it at startup. It requires nginx-ext with shared-memory persistence enabled; unsupported builds reject this parameter. Relative file paths use the nginx prefix. Use a writable path outside native cache directories, and retain it across container recreation. After successful startup, the restored file is removed; the next orderly shutdown writes a fresh snapshot.
+The optional `state` parameter saves the zone on an orderly nginx shutdown and restores it at startup. It is available in builds with shared memory persistence support. Relative file paths use the nginx prefix. Use a writable path outside native cache directories, and retain it across container recreation. After successful startup, the restored file is removed; the next orderly shutdown writes a fresh snapshot.
 
 ```nginx
 cache_purge_state_zone zone=purge:1m state=/var/lib/nginx/purge.zone;
@@ -250,7 +250,7 @@ cache_purge_state_zone zone=purge:1m state=/var/lib/nginx/purge.zone;
 
 Restored rules retain their original propagation deadlines; restarting does not extend the propagation window. Accepted tasks resume from the persistent index, and cleanup counters are retained. State files must belong to the same index and configuration and must not be shared between independent nginx instances.
 
-This saves purge rules. To retain the strict Invalidate behavior of existing cache entries, also enable nginx-ext persistence for each native cache zone:
+This saves purge rules. To retain the strict Invalidate behavior of existing cache entries, also configure a state file for each native cache zone:
 
 ```nginx
 proxy_cache_path /var/cache/nginx/content
@@ -542,9 +542,9 @@ python3 t/native_cache_runtime.py \
     --output /tmp/native-cache.json
 ```
 
-Use `--extension 1` with nginx-ext. The tests check strict Invalidate support against the generated build configuration. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and backend libraries built with `CACHE_PURGE_STORE_SANITIZE=ON`.
+Use `--extension 1` when building with `NGX_EXT`. The tests check strict Invalidate support against the generated build configuration. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and backend libraries built with `CACHE_PURGE_STORE_SANITIZE=ON`.
 
-With a persistence-capable nginx-ext build, `--state` also verifies saved native cache zones, the first request after restart, and retained propagation rules. The combined runner `t/persistent_runtime.py` accepts the same option with `--extension 1`.
+With shared memory persistence enabled, `--state` also verifies saved native cache zones, the first request after restart, and retained propagation rules. The combined runner `t/persistent_runtime.py` accepts the same option with `--extension 1`.
 
 `t/persistent_runtime.py` also checks key variables and the independence of origin revalidation policy and strict Invalidate. To run the key suite against an existing combined binary, use `python3 t/key_runtime.py --binary /path/to/nginx --output /tmp/key.json`; add `--expr` when enabled.
 

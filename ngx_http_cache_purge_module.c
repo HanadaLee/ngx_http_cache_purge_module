@@ -747,11 +747,12 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
 {
     ngx_http_cache_purge_main_conf_t  *main = data;
 
-    u_char     *p;
-    ssize_t     size;
-    ngx_str_t  *value, name, file, s;
-    ngx_uint_t  i;
-#if (NGX_RESTY_SHM_PERSISTENCE)
+    u_char                *p;
+    ssize_t                size;
+    ngx_str_t             *value, name, s;
+    ngx_uint_t             i;
+#if (NGX_EXT)
+    ngx_str_t              file;
     ngx_shm_zone_params_t  zp;
 #endif
 
@@ -761,8 +762,11 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
 
     value = cf->args->elts;
     ngx_str_null(&name);
-    ngx_str_null(&file);
     size = 0;
+
+#if (NGX_EXT)
+    ngx_str_null(&file);
+#endif
 
     for (i = 1; i < cf->args->nelts; i++) {
         if (ngx_strncmp(value[i].data, "zone=", 5) == 0) {
@@ -795,6 +799,7 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
             continue;
         }
 
+#if (NGX_EXT)
         if (ngx_strncmp(value[i].data, "state=", 6) == 0) {
             if (file.data != NULL) {
                 return "has a duplicate state parameter";
@@ -813,6 +818,7 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
 
             continue;
         }
+#endif
 
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "invalid parameter \"%V\"", &value[i]);
@@ -827,8 +833,8 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
         return "requires a shared zone of at least 1m";
     }
 
+#if (NGX_EXT)
     if (file.data != NULL) {
-#if (NGX_RESTY_SHM_PERSISTENCE)
         ngx_memzero(&zp, sizeof(ngx_shm_zone_params_t));
         zp.name = name;
         zp.size = size;
@@ -841,11 +847,10 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
         }
 
         main->zone = ngx_shared_memory_add_ext(cf, &zp);
-#else
-        return "state requires nginx-ext shared memory persistence support";
-#endif
 
-    } else {
+    } else
+#endif
+    {
         main->zone = ngx_shared_memory_add(cf, &name, (size_t) size,
                                            &ngx_http_cache_purge_module);
     }
@@ -854,7 +859,7 @@ ngx_http_cache_purge_state_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *data)
         return NGX_CONF_ERROR;
     }
 
-#if (NGX_SHM_ZONE_IMPORT)
+#if (NGX_EXT)
     if (main->zone->state) {
         main->zone->state->import_zone = ngx_http_cache_purge_state_import;
     }

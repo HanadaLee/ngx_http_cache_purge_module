@@ -57,7 +57,7 @@ if args.public_module:
 if args.slice or args.protocols:
     assert args.public_module, 'extended HTTP checks require --public-module'
 if args.state:
-    assert args.public_module and args.extension, '--state requires the public module and nginx-ext'
+    assert args.public_module and args.extension, '--state requires the public module and --extension 1'
 repo = Path(__file__).resolve().parent.parent
 root = args.reuse_build or Path(tempfile.mkdtemp(prefix='cache-native-runtime-'))
 build, addon, run = root / 'nginx', root / 'addon', root / 'run'
@@ -77,8 +77,6 @@ with tarfile.open(fileobj=io.BytesIO(archive)) as source:
     core_files = [entry for entry in source if entry.isfile() and entry.name.startswith('src/')]
     for entry in core_files:
         assert (build / entry.name).read_bytes() == source.extractfile(entry).read(), entry.name
-state_supported = args.extension and 'NGX_RESTY_SHM_PERSISTENCE' in (build / 'src/core/ngx_cycle.h').read_text()
-assert not args.state or state_supported, 'core has no shared memory persistence support'
 inputs = ('ngx_http_cache_purge_files.c', 'ngx_http_cache_purge.h',
           'ngx_http_cache_purge_internal.h', 'rocksdb/ngx_http_cache_rocksdb.h',
           't/ngx_http_cache_purge_native_probe.c')
@@ -554,8 +552,8 @@ if args.public_module:
                          ('zone=purge:1m unknown=1', False),
                          ('zone=purge:1m state=', False),
                          ('zone=purge:1m state=one state=two', False),
-                         (f'zone=purge:1m state={run}/parse.zone', bool(state_supported)),
-                         (f'state={run}/parse.zone zone=purge:1m', bool(state_supported)),
+                         (f'zone=purge:1m state={run}/parse.zone', bool(args.extension)),
+                         (f'state={run}/parse.zone zone=purge:1m', bool(args.extension)),
                          ('zone=purge:1m zone=other:1m', False),
                          ('zone=purge:1m; cache_purge_state_zone zone=other:1m', False)):
         candidate = config.replace(zone_directive, f'cache_purge_state_zone {value};')

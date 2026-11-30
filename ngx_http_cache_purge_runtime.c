@@ -118,7 +118,7 @@ static void ngx_http_cache_purge_state_publish(
     const ngx_http_cache_purge_job_t *job);
 static void ngx_http_cache_purge_state_remove(
     ngx_http_cache_purge_state_t *state, ngx_http_cache_purge_rule_t *rule);
-#if (NGX_RESTY_SHM_PERSISTENCE)
+#if (NGX_EXT)
 static void ngx_http_cache_purge_state_restore(
     ngx_http_cache_purge_state_t *state);
 #endif
@@ -702,7 +702,7 @@ ngx_http_cache_purge_state_remove(ngx_http_cache_purge_state_t *state,
 }
 
 
-#if (NGX_RESTY_SHM_PERSISTENCE)
+#if (NGX_EXT)
 
 ngx_int_t
 ngx_http_cache_purge_state_signature(ngx_conf_t *cf, ngx_str_t *signature)
@@ -773,10 +773,6 @@ ngx_http_cache_purge_state_restore(ngx_http_cache_purge_state_t *state)
     ngx_shmtx_unlock(&state->pool->mutex);
 }
 
-#endif
-
-
-#if (NGX_SHM_ZONE_IMPORT)
 
 ngx_int_t
 ngx_http_cache_purge_state_import(ngx_shm_zone_t *zone,
@@ -847,6 +843,7 @@ ngx_http_cache_purge_state_import(ngx_shm_zone_t *zone,
         job.issued = rule.issued;
         job.retain_until = rule.retain_until;
         job.select = rule.select;
+
         fields[0] = &job.select.value;
         fields[1] = &job.select.namespace_value;
         fields[2] = &job.select.misc;
@@ -928,7 +925,7 @@ ngx_http_cache_purge_state_init(ngx_shm_zone_t *zone, void *old)
 
     state->shared = shared;
 
-#if (NGX_RESTY_SHM_PERSISTENCE)
+#if (NGX_EXT)
     if (old == NULL && zone->shm.exists && zone->restore) {
         ngx_http_cache_purge_state_restore(state);
     }
