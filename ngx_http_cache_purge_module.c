@@ -594,6 +594,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_cache_purge_loc_conf_t   *conf = child;
 
     void                            ***location;
+    ngx_flag_t                         fallback;
     ngx_uint_t                         i;
     ngx_http_cache_purge_main_conf_t  *main;
 
@@ -627,15 +628,18 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     }
 
     for (i = 0; i < NGX_HTTP_CACHE_PURGE_FLAGS; i++) {
+        /* Only an explicit off confines a PURGE to the local cache. */
+        fallback = (i == NGX_HTTP_CACHE_PURGE_PROPAGATION) ? NGX_CONF_UNSET : 0;
+
 #if (NGX_EXPR)
         if (ngx_conf_merge_expr_flag_value(cf, &conf->flag[i], prev->flag[i],
-                                           0)
+                                           fallback)
             != NGX_OK)
         {
             return NGX_CONF_ERROR;
         }
 #else
-        ngx_conf_merge_value(conf->flag[i], prev->flag[i], 0);
+        ngx_conf_merge_value(conf->flag[i], prev->flag[i], fallback);
 #endif
     }
 

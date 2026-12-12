@@ -1590,7 +1590,11 @@ ngx_http_cache_purge_enqueue(ngx_http_cache_purge_main_conf_t *main,
         return NGX_AGAIN;
     }
 
-    if (ctx->command == NGX_HTTP_CACHE_PURGE_SUBMIT) {
+    if (ctx->command == NGX_HTTP_CACHE_PURGE_SUBMIT
+        && ngx_http_cache_purge_get_flag(ctx->request,
+                                         NGX_HTTP_CACHE_PURGE_PROPAGATION)
+           != 0)
+    {
         ctx->job.retain_until = (uint64_t) ngx_time()
                                 + (main->propagation + 999) / 1000;
     }

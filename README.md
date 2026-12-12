@@ -361,6 +361,8 @@ Keep both values and the selector/action unchanged when retrying. Reusing an ID 
 
 Enables outgoing purge headers for managed proxy requests. Enable it when the target is a CDN parent and leave it off when the target is the origin.
 
+On a `PURGE` request, an explicit `off` limits the operation to the local cache (`propagation_until` is zero). Otherwise, the operation is eligible for propagation on subsequent proxy requests.
+
 ### cache_purge_ignore_propagation
 
 | Syntax: | **cache_purge_ignore_propagation** `on` \| `off`; |

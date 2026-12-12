@@ -124,9 +124,11 @@ def hit(tier, path, headers=None):
         time.sleep(.01)
 
 
-def submit(path, action, kind='url', namespace=''):
+def submit(path, action, kind='url', namespace='', local=False):
     time.sleep(1.05)
-    result = request('l1', '/control', 'PURGE', {
+    endpoint = '/local' if local and not args.expr else '/control'
+    result = request('l1', endpoint, 'PURGE', {
+        **({'X-Local': '1'} if local else {}),
         'X-Target': path,
         'X-Test-Namespace': namespace,
         'X-Cache-Purge-Action': action, 'X-Cache-Purge-Type': kind,
@@ -178,11 +180,21 @@ try:
             proxy_ssl_name cache.test;'''
         propagation = 'on' if tier == 'l1' else 'off'
         conditions = ''
+        local_control = '''location = /local {
+            proxy_cache_purge on;
+            proxy_cache_purge_propagation off;
+            cache_key_uri $http_x_target;
+            cache_purge_action $http_x_cache_purge_action;
+        }'''
+        local_flag = ''
         header_names = (f'cache_purge_propagation_headers time={time_header} action={action_header};'
                         if args.custom_headers else '')
         flags = f'proxy_cache_purge_propagation {propagation};'
         if args.expr:
-            conditions = '''expr allow_propagation str_eq $http_x_origin "";
+            local_control = ''
+            local_flag = 'when local_purge { proxy_cache_purge_propagation off; }'
+            conditions = '''expr local_purge str_eq $http_x_local 1;
+    expr allow_propagation str_eq $http_x_origin "";
     expr ignore_propagation str_eq $http_x_ignore 1;'''
             flags = ('''when allow_propagation { proxy_cache_purge_propagation on; }
             proxy_cache_purge_propagation off;''' if tier == 'l1' else flags)
@@ -226,7 +238,9 @@ http {{
         listen 127.0.0.1:{ports[tier]};
         {tls_server}
         location /management/ {{ cache_purge_api; }}
+        {local_control}
         location = /control {{
+            {local_flag}
             proxy_cache_purge on;
             cache_key_uri $http_x_target;
             cache_purge_tags $http_x_cache_purge_tags;
@@ -311,6 +325,26 @@ http {{
             'X-Cache-Purge-Action': 'delete'})
         assert result['cache'] == 'HIT' and len(state['calls']) == previous, result
     checks.append('the configured header pair controls case-insensitive input and output independently of management action; malformed requirements do not invalidate a HIT')
+
+    path = '/local-purge'
+    hit('l2', path)
+    hit('l1', path)
+    operation = submit(path, 'delete', 'key', local=True)
+    assert operation['propagation_until'] == 0, operation
+    previous = len(state['calls'])
+    result = request('l1', path)
+    assert result['cache'] == 'MISS' and result['body'] == 'body-v1', result
+    seen = parent_log(path)
+    assert seen['time'] == '' and seen['action'] == '', seen
+    assert len(state['calls']) == previous and request('l1', path)['cache'] == 'HIT'
+    assert seen['cache'] == 'HIT', seen
+    operation = submit(path, 'delete', 'key')
+    assert operation['propagation_until'] > 0, operation
+    assert request('l1', path)['cache'] == 'MISS'
+    seen = parent_log(path)
+    assert seen['time'] == str(operation['effective_at']) and seen['action'] == 'delete', seen
+    assert seen['cache'] == 'MISS' and len(state['calls']) == previous + 1, seen
+    checks.append('local PURGE preserves the L2 HIT and a normal PURGE of the same key reaches L2')
 
     path = '/invalidate'
     hit('l2', path)
