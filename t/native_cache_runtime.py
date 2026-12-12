@@ -1120,7 +1120,8 @@ try:
             response = accepted('delete', url, 70, headers={
                 'X-Cache-Purge-Operation-Id': '', 'X-Cache-Purge-Issued-At': ''})
             assert response['status'] == 202
-            assert json.loads(response['body'])['operation_id'] != 'test-70'
+            automatic_id = json.loads(response['body'])['operation_id']
+            assert re.fullmatch('[0-9a-f]{32}', automatic_id), response
             if args.expr:
                 response = accepted('delete', url, 71, headers={
                     'X-Pair': '1', 'X-Pair-Id': 'test-72',
@@ -1157,10 +1158,16 @@ try:
                     {'X-Operation-Id': 'invalid-time', 'X-Operation-Time': 'invalid'}):
                 response = request('/operation-headers/inherited', headers, method='PURGE')
                 assert response['status'] == 400, response
-            response = request('/operation-headers/inherited', method='PURGE')
-            assert response['status'] == 202, response
-            assert re.fullmatch('[0-9a-f]{32}', json.loads(response['body'])['operation_id'])
-            checks.append('custom operation headers reject partial, repeated and invalid values and generate an ID when both are absent')
+            generated = {automatic_id}
+            for _ in range(4):
+                response = request('/operation-headers/inherited', method='PURGE')
+                assert response['status'] == 202, response
+                operation_id = json.loads(response['body'])['operation_id']
+                assert re.fullmatch('[0-9a-f]{32}', operation_id), response
+                assert operation_id not in generated, response
+                generated.add(operation_id)
+                assert request('/management/operations/' + operation_id)['status'] == 200
+            checks.append('custom operation headers reject partial, repeated and invalid values; automatic IDs are distinct and queryable')
 
             for identifier, kind in enumerate(('url', 'key', 'prefix', 'host', 'host-tag'), 80):
                 hit('/opaque/item')

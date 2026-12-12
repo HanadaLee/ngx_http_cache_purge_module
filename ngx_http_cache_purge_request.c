@@ -33,7 +33,6 @@
 
 #include "ngx_http_cache_purge.h"
 #include <ngx_md5.h>
-#include <sys/random.h>
 
 #if (NGX_HTTP_PROXY_FILTER)
 #include <ngx_http_proxy_filter_module.h>
@@ -108,6 +107,8 @@ static ngx_int_t ngx_http_cache_purge_match(ngx_http_request_t *r,
     ngx_uint_t tags);
 static ngx_int_t ngx_http_cache_purge_send_response(ngx_http_request_t *r,
     ngx_uint_t status, ngx_str_t body);
+static ngx_int_t ngx_http_cache_purge_generate_id(ngx_http_request_t *r,
+    ngx_str_t *id);
 static void ngx_http_cache_purge_id(ngx_str_t id,
     ngx_http_cache_rocksdb_bytes_t namespace_value, u_char output[16]);
 static ngx_int_t ngx_http_cache_purge_id_valid(ngx_str_t id);
@@ -1471,6 +1472,68 @@ ngx_http_cache_purge_send_response(ngx_http_request_t *r, ngx_uint_t status,
 }
 
 
+/* Follow ngx_http_variable_request_id() independently of the request ID. */
+static ngx_int_t
+ngx_http_cache_purge_generate_id(ngx_http_request_t *r, ngx_str_t *id)
+{
+#if (nginx_version >= 1031002)
+    uint64_t         random_bytes[2];
+
+    static uint64_t  counter, key[2];
+#elif (NGX_OPENSSL)
+    u_char           random_bytes[16];
+#endif
+
+    id->data = ngx_pnalloc(r->pool, 32);
+    if (id->data == NULL) {
+        return NGX_ERROR;
+    }
+
+    id->len = 32;
+
+#if (nginx_version >= 1031002)
+
+    if (counter == 0) {
+#if (NGX_OPENSSL)
+        if (RAND_bytes((u_char *) key, 16) != 1)
+#endif
+        {
+            key[0] = ((uint64_t) ngx_random() << 32) | (uint32_t) ngx_random();
+            key[1] = ((uint64_t) ngx_random() << 32) | (uint32_t) ngx_random();
+            key[0] ^= (uint64_t) ngx_pid << 16;
+            key[1] ^= (uint64_t) ngx_time();
+        }
+    }
+
+    counter++;
+    random_bytes[0] = ngx_siphash(key[0], key[1], (u_char *) &counter, 8);
+
+    counter++;
+    random_bytes[1] = ngx_siphash(key[0], key[1], (u_char *) &counter, 8);
+
+    ngx_hex_dump(id->data, (u_char *) random_bytes, 16);
+
+#else
+
+#if (NGX_OPENSSL)
+    if (RAND_bytes(random_bytes, 16) == 1) {
+        ngx_hex_dump(id->data, random_bytes, 16);
+        return NGX_OK;
+    }
+
+    ngx_ssl_error(NGX_LOG_ERR, r->connection->log, 0, "RAND_bytes() failed");
+#endif
+
+    ngx_sprintf(id->data, "%08xD%08xD%08xD%08xD",
+                (uint32_t) ngx_random(), (uint32_t) ngx_random(),
+                (uint32_t) ngx_random(), (uint32_t) ngx_random());
+
+#endif
+
+    return NGX_OK;
+}
+
+
 static void
 ngx_http_cache_purge_id(ngx_str_t id,
     ngx_http_cache_rocksdb_bytes_t namespace_value, u_char output[16])
@@ -1687,7 +1750,6 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     ngx_uint_t                         i, enabled;
     ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_entry_t       entry;
-    u_char                             random[16];
 
     if (!ngx_http_cache_purge_equal(r->method_name, "PURGE")) {
         return NGX_DECLINED;
@@ -1862,19 +1924,12 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     }
 
     if (ctx->operation_id.len == 0) {
-        if (getrandom(random, sizeof(random), 0) != sizeof(random)) {
+        if (ngx_http_cache_purge_generate_id(r, &ctx->operation_id) != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        ctx->operation_id.data = ngx_pnalloc(r->pool, 32);
-
-        if (ctx->operation_id.data == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        ctx->operation_id.len = 32;
-        ngx_hex_dump(ctx->operation_id.data, random, 16);
         issued = (uint64_t) ngx_time() * 1000;
+
     } else if (ngx_http_cache_purge_id_valid(ctx->operation_id) != NGX_OK
                || ngx_http_cache_purge_parse_number(stamp, &issued) != NGX_OK
                || issued < 1000)
