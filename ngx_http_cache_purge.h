@@ -192,7 +192,9 @@ typedef enum {
     NGX_HTTP_CACHE_PURGE_FASTCGI,
     NGX_HTTP_CACHE_PURGE_SCGI,
     NGX_HTTP_CACHE_PURGE_UWSGI,
-    NGX_HTTP_CACHE_PURGE_PROPAGATION,
+    NGX_HTTP_CACHE_PURGE_PROTOCOLS,
+
+    NGX_HTTP_CACHE_PURGE_PROPAGATION = NGX_HTTP_CACHE_PURGE_PROTOCOLS,
     NGX_HTTP_CACHE_PURGE_IGNORE_PROPAGATION,
     NGX_HTTP_CACHE_PURGE_FLAGS
 } ngx_http_cache_purge_flag_e;
@@ -201,6 +203,14 @@ typedef enum {
 typedef void (*ngx_http_cache_purge_finalize_pt)(ngx_http_request_t *r,
     ngx_int_t rc);
 typedef ngx_int_t (*ngx_http_cache_purge_create_pt)(ngx_http_request_t *r);
+
+
+typedef struct {
+    ngx_buf_tag_t                     tag;
+    ngx_http_cache_purge_create_pt    create;
+    ngx_http_cache_purge_finalize_pt  finalize;
+} ngx_http_cache_purge_upstream_t;
+
 
 typedef struct {
     ngx_http_cache_purge_state_t      state;
@@ -214,10 +224,7 @@ typedef struct {
     ngx_int_t                         keys[NGX_HTTP_CACHE_PURGE_KEYS];
     ngx_http_complex_value_t          defaults[NGX_HTTP_CACHE_PURGE_VALUES];
     ngx_array_t                       groups[NGX_HTTP_CACHE_PURGE_GROUPS];
-    ngx_http_complex_value_t          guard[4];
-    ngx_buf_tag_t                     protocol[4];
-    ngx_http_cache_purge_finalize_pt  finalize[4];
-    ngx_http_cache_purge_create_pt    create[4];
+    ngx_http_cache_purge_upstream_t   upstream[NGX_HTTP_CACHE_PURGE_PROTOCOLS];
 } ngx_http_cache_purge_main_conf_t;
 
 
@@ -239,7 +246,10 @@ ngx_int_t ngx_http_cache_purge_early_guard(ngx_http_request_t *r,
 #endif
 
 ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value);
-ngx_int_t ngx_http_cache_purge_add_variables(ngx_conf_t *cf);
+ngx_int_t ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+ngx_int_t ngx_http_cache_purge_propagation_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 ngx_int_t ngx_http_cache_purge_init_handlers(ngx_conf_t *cf);
 ngx_int_t ngx_http_cache_purge_api_handler(ngx_http_request_t *r);
 ngx_flag_t ngx_http_cache_purge_get_flag(ngx_http_request_t *r, ngx_uint_t n);

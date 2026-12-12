@@ -32,6 +32,14 @@
 #include "ngx_http_cache_purge.h"
 
 
+typedef struct {
+    ngx_uint_t  protocol;
+    ngx_str_t   bypass;
+    ngx_str_t   variable;
+} ngx_http_cache_purge_guard_t;
+
+
+static ngx_int_t ngx_http_cache_purge_add_variables(ngx_conf_t *cf);
 static void *ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf);
 static void *ngx_http_cache_purge_create_loc_conf(ngx_conf_t *cf);
@@ -49,6 +57,11 @@ static char *ngx_http_cache_purge_state_zone(ngx_conf_t *cf,
 static char *ngx_http_cache_purge_api(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static ngx_int_t ngx_http_cache_purge_path_contains(ngx_str_t a, ngx_str_t b);
+static ngx_uint_t ngx_http_cache_purge_flag_possible(
+    ngx_http_cache_purge_loc_conf_t *conf, ngx_uint_t n);
+static ngx_int_t ngx_http_cache_purge_add_guard(ngx_conf_t *cf,
+    ngx_http_cache_purge_main_conf_t *main, ngx_module_t *module,
+    ngx_command_t *cmd);
 static ngx_int_t ngx_http_cache_purge_init(ngx_conf_t *cf);
 static ngx_int_t ngx_http_cache_purge_init_module(ngx_cycle_t *cycle);
 static ngx_int_t ngx_http_cache_purge_init_process(ngx_cycle_t *cycle);
@@ -87,6 +100,38 @@ static ngx_str_t  ngx_http_cache_purge_group_defaults[][2] = {
       ngx_string("X-Cache-Purge-Issued-At") },
     { ngx_string("X-Cache-Purge-Time"),
       ngx_string("X-Cache-Purge-Action") }
+};
+
+
+static ngx_http_cache_purge_guard_t  ngx_http_cache_purge_guards[] = {
+
+    { NGX_HTTP_CACHE_PURGE_PROXY, ngx_string("proxy_cache_bypass"),
+      ngx_string("$cache_purge_proxy_guard") },
+
+    { NGX_HTTP_CACHE_PURGE_FASTCGI, ngx_string("fastcgi_cache_bypass"),
+      ngx_string("$cache_purge_fastcgi_guard") },
+
+    { NGX_HTTP_CACHE_PURGE_SCGI, ngx_string("scgi_cache_bypass"),
+      ngx_string("$cache_purge_scgi_guard") },
+
+    { NGX_HTTP_CACHE_PURGE_UWSGI, ngx_string("uwsgi_cache_bypass"),
+      ngx_string("$cache_purge_uwsgi_guard") },
+
+    { 0, ngx_null_string, ngx_null_string }
+};
+
+
+static ngx_http_variable_t  ngx_http_cache_purge_vars[] = {
+
+    { ngx_string("cache_purge_propagation_time"), NULL,
+      ngx_http_cache_purge_propagation_variable, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("cache_purge_propagation_action"), NULL,
+      ngx_http_cache_purge_propagation_variable, 1,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+      ngx_http_null_variable
 };
 
 
@@ -328,6 +373,40 @@ ngx_module_t  ngx_http_cache_purge_module = {
     NULL,                                   /* exit master */
     NGX_MODULE_V1_PADDING
 };
+
+
+static ngx_int_t
+ngx_http_cache_purge_add_variables(ngx_conf_t *cf)
+{
+    ngx_str_t                      name;
+    ngx_http_variable_t           *var, *v;
+    ngx_http_cache_purge_guard_t  *guard;
+
+    for (guard = ngx_http_cache_purge_guards; guard->bypass.len; guard++) {
+        name.len = guard->variable.len - 1;
+        name.data = guard->variable.data + 1;
+
+        var = ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE);
+        if (var == NULL) {
+            return NGX_ERROR;
+        }
+
+        var->get_handler = ngx_http_cache_purge_guard_variable;
+        var->data = guard->protocol;
+    }
+
+    for (v = ngx_http_cache_purge_vars; v->name.len; v++) {
+        var = ngx_http_add_variable(cf, &v->name, v->flags);
+        if (var == NULL) {
+            return NGX_ERROR;
+        }
+
+        var->get_handler = v->get_handler;
+        var->data = v->data;
+    }
+
+    return NGX_OK;
+}
 
 
 static void *
@@ -587,6 +666,33 @@ ngx_http_cache_purge_set_group_slot(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+static ngx_uint_t
+ngx_http_cache_purge_flag_possible(ngx_http_cache_purge_loc_conf_t *conf,
+    ngx_uint_t n)
+{
+#if (NGX_EXPR)
+    ngx_uint_t                 i;
+    ngx_conf_expr_flag_ctx_t  *values;
+
+    if (conf->flag[n] == NULL || conf->flag[n] == NGX_CONF_UNSET_PTR) {
+        return 0;
+    }
+
+    values = conf->flag[n]->elts;
+
+    for (i = 0; i < conf->flag[n]->nelts; i++) {
+        if (values[i].value == 1) {
+            return 1;
+        }
+    }
+
+    return 0;
+#else
+    return conf->flag[n] == 1;
+#endif
+}
+
+
 static char *
 ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -641,9 +747,24 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 #else
         ngx_conf_merge_value(conf->flag[i], prev->flag[i], fallback);
 #endif
+
+        if (main->path == NULL && i < NGX_HTTP_CACHE_PURGE_PROTOCOLS
+            && ngx_http_cache_purge_flag_possible(conf, i))
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "cache purge locations require "
+                               "cache_purge_index_store and "
+                               "cache_purge_state_zone");
+            return NGX_CONF_ERROR;
+        }
     }
 
     ngx_conf_merge_str_value(conf->api, prev->api, "");
+
+    if (main->path == NULL) {
+        return NGX_CONF_OK;
+    }
+
     location = ngx_array_push(&main->locations);
 
     if (location == NULL) {
@@ -904,6 +1025,90 @@ ngx_http_cache_purge_path_contains(ngx_str_t a, ngx_str_t b)
 
 
 static ngx_int_t
+ngx_http_cache_purge_add_guard(ngx_conf_t *cf,
+    ngx_http_cache_purge_main_conf_t *main, ngx_module_t *module,
+    ngx_command_t *cmd)
+{
+    void        ***locations;
+    ngx_uint_t     i, n;
+    ngx_array_t  **slot, *array;
+
+    ngx_http_complex_value_t          cv, *values;
+    ngx_http_cache_purge_guard_t     *guard;
+    ngx_http_cache_purge_loc_conf_t  *conf;
+    ngx_http_compile_complex_value_t  ccv;
+
+    for (guard = ngx_http_cache_purge_guards; guard->bypass.len; guard++) {
+        if (cmd->name.len == guard->bypass.len
+            && ngx_strncasecmp(cmd->name.data, guard->bypass.data,
+                               cmd->name.len)
+               == 0)
+        {
+            break;
+        }
+    }
+
+    if (guard->bypass.len == 0) {
+        return NGX_OK;
+    }
+
+    ngx_memzero(&cv, sizeof(cv));
+    ngx_memzero(&ccv, sizeof(ccv));
+    ccv.cf = cf;
+    ccv.value = &guard->variable;
+    ccv.complex_value = &cv;
+
+    if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    main->upstream[guard->protocol].tag = (ngx_buf_tag_t) module;
+    locations = main->locations.elts;
+
+    for (i = 0; i < main->locations.nelts; i++) {
+        conf = locations[i][ngx_http_cache_purge_module.ctx_index];
+
+        if (!ngx_http_cache_purge_flag_possible(conf, guard->protocol)) {
+            continue;
+        }
+
+        slot = (ngx_array_t **) ((u_char *) locations[i][module->ctx_index]
+                                 + cmd->offset);
+        n = *slot && *slot != NGX_CONF_UNSET_PTR ? (*slot)->nelts : 0;
+
+        if (n) {
+            values = (*slot)->elts;
+
+            if (values[0].values == cv.values) {
+                continue;
+            }
+        }
+
+        array = ngx_array_create(cf->pool, n + 1, sizeof(*values));
+        if (array == NULL) {
+            return NGX_ERROR;
+        }
+
+        values = ngx_array_push_n(array, n + 1);
+        if (values == NULL) {
+            return NGX_ERROR;
+        }
+
+        /* Run the guard before any user predicate can short-circuit. */
+        values[0] = cv;
+
+        if (n) {
+            ngx_memcpy(values + 1, (*slot)->elts, n * sizeof(*values));
+        }
+
+        *slot = array;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_cache_purge_init(ngx_conf_t *cf)
 {
     void         *conf;
@@ -972,6 +1177,10 @@ ngx_http_cache_purge_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+    if (main->path == NULL) {
+        return NGX_OK;
+    }
+
     for (i = 0; cf->cycle->modules[i] != NULL; i++) {
         module = cf->cycle->modules[i];
 
@@ -980,6 +1189,18 @@ ngx_http_cache_purge_init(ngx_conf_t *cf)
         }
 
         for (command = module->commands; command->name.len; command++) {
+            if (command->set == ngx_http_set_predicate_slot
+                && command->conf == NGX_HTTP_LOC_CONF_OFFSET)
+            {
+                if (ngx_http_cache_purge_add_guard(cf, main, module, command)
+                    != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+
+                continue;
+            }
+
             if (command->set != ngx_http_file_cache_set_slot
                 || command->conf != NGX_HTTP_MAIN_CONF_OFFSET)
             {
@@ -1000,11 +1221,10 @@ ngx_http_cache_purge_init(ngx_conf_t *cf)
 
                 *slot = caches[j];
 
-                if (main->path != NULL
-                    && (ngx_http_cache_purge_path_contains(
-                            main->path->name, caches[j]->path->name)
-                        || ngx_http_cache_purge_path_contains(
-                            caches[j]->path->name, main->path->name)))
+                if (ngx_http_cache_purge_path_contains(main->path->name,
+                                                       caches[j]->path->name)
+                    || ngx_http_cache_purge_path_contains(caches[j]->path->name,
+                                                          main->path->name))
                 {
                     ngx_conf_log_error(
                         NGX_LOG_EMERG, cf, 0,

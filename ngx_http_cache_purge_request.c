@@ -104,15 +104,6 @@ static ngx_int_t ngx_http_cache_purge_enqueue(
     ngx_http_cache_purge_main_conf_t *main, ngx_http_cache_purge_ctx_t *ctx);
 static ngx_int_t ngx_http_cache_purge_submit(ngx_http_request_t *r,
     ngx_http_cache_purge_ctx_t *ctx, ngx_uint_t type);
-static ngx_uint_t ngx_http_cache_purge_flag_possible(
-    ngx_http_cache_purge_loc_conf_t *conf, ngx_uint_t n);
-
-
-static ngx_http_output_header_filter_pt  ngx_http_next_header_filter;
-static ngx_int_t ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
-    ngx_http_variable_value_t *v, uintptr_t data);
-static ngx_int_t ngx_http_cache_purge_propagation_variable(
-    ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_cache_purge_header_filter(ngx_http_request_t *r);
 static ngx_int_t ngx_http_cache_purge_log_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_cache_purge_handler(ngx_http_request_t *r);
@@ -129,6 +120,9 @@ static ngx_int_t ngx_http_cache_purge_subrequest_done(ngx_http_request_t *r,
 static ngx_int_t ngx_http_cache_purge_proxy_request_filter(
     ngx_http_request_t *r, ngx_http_proxy_filter_ctx_t *filter);
 #endif
+
+
+static ngx_http_output_header_filter_pt  ngx_http_next_header_filter;
 
 
 static ngx_uint_t
@@ -155,9 +149,9 @@ ngx_http_cache_purge_get_protocol(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    for (i = 0; i < 4; i++) {
-        if (main->protocol[i] != NULL
-            && r->upstream->output.tag == main->protocol[i]
+    for (i = 0; i < NGX_HTTP_CACHE_PURGE_PROTOCOLS; i++) {
+        if (main->upstream[i].tag != NULL
+            && r->upstream->output.tag == main->upstream[i].tag
             && ngx_http_cache_purge_get_flag(r, i) == 1)
         {
             return (ngx_int_t) i;
@@ -662,7 +656,7 @@ ngx_http_cache_purge_early_guard(ngx_http_request_t *r, time_t started,
 #endif
 
 
-static ngx_int_t
+ngx_int_t
 ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
@@ -671,6 +665,7 @@ ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     ngx_http_cache_t                  *cache;
 #endif
     ngx_http_cache_purge_ctx_t        *ctx;
+    ngx_http_cache_purge_upstream_t   *upstream;
     ngx_http_cache_purge_main_conf_t  *main;
 
     *v = ngx_http_variable_null_value;
@@ -680,31 +675,34 @@ ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     }
 
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    upstream = &main->upstream[data];
 
     if (r->upstream->create_request != ngx_http_cache_purge_create_request) {
-        if (main->create[data] != NULL
-            && main->create[data] != r->upstream->create_request)
+        if (upstream->create != NULL
+            && upstream->create != r->upstream->create_request)
         {
             return NGX_ERROR;
         }
 
-        main->create[data] = r->upstream->create_request;
+        upstream->create = r->upstream->create_request;
         r->upstream->create_request = ngx_http_cache_purge_create_request;
     }
 
     if (r->upstream->finalize_request != ngx_http_cache_purge_finalize_request)
     {
-        if (main->finalize[data] != NULL
-            && main->finalize[data] != r->upstream->finalize_request)
+        if (upstream->finalize != NULL
+            && upstream->finalize != r->upstream->finalize_request)
         {
             return NGX_ERROR;
         }
 
-        main->finalize[data] = r->upstream->finalize_request;
+        upstream->finalize = r->upstream->finalize_request;
         r->upstream->finalize_request = ngx_http_cache_purge_finalize_request;
     }
 
-    if (data == 0 && ngx_http_cache_purge_parse_propagation(r) != NGX_OK) {
+    if (data == NGX_HTTP_CACHE_PURGE_PROXY
+        && ngx_http_cache_purge_parse_propagation(r) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -759,11 +757,11 @@ ngx_http_cache_purge_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
 
-    for (i = 0; i < 4; i++) {
-        if (r->upstream->output.tag == main->protocol[i]
-            && main->finalize[i] != NULL)
+    for (i = 0; i < NGX_HTTP_CACHE_PURGE_PROTOCOLS; i++) {
+        if (r->upstream->output.tag == main->upstream[i].tag
+            && main->upstream[i].finalize != NULL)
         {
-            main->finalize[i](r, rc);
+            main->upstream[i].finalize(r, rc);
 
             return;
         }
@@ -774,8 +772,8 @@ ngx_http_cache_purge_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 static ngx_int_t
 ngx_http_cache_purge_create_request(ngx_http_request_t *r)
 {
-    ngx_int_t                          protocol;
     ngx_int_t                          rc;
+    ngx_uint_t                         i;
     ngx_http_cache_t                  *cache;
     ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_entry_t       entry;
@@ -784,13 +782,15 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
 
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
 
-    for (protocol = 0; protocol < 4; protocol++) {
-        if (r->upstream->output.tag == main->protocol[protocol]) {
+    for (i = 0; i < NGX_HTTP_CACHE_PURGE_PROTOCOLS; i++) {
+        if (r->upstream->output.tag == main->upstream[i].tag) {
             break;
         }
     }
 
-    if (protocol == 4 || main->create[protocol] == NULL) {
+    if (i == NGX_HTTP_CACHE_PURGE_PROTOCOLS
+        || main->upstream[i].create == NULL)
+    {
         return NGX_ERROR;
     }
 
@@ -802,7 +802,7 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
         r->upstream->cache_status = NGX_HTTP_CACHE_MISS;
         r->cache = NULL;
 
-        return main->create[protocol](r);
+        return main->upstream[i].create(r);
     }
 
     if (r != r->main && r->cache != NULL
@@ -862,7 +862,7 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
 #endif
     }
 
-    if (protocol == 0 && cache != NULL
+    if (i == NGX_HTTP_CACHE_PURGE_PROXY && cache != NULL
         && ngx_http_cache_purge_state_active(&main->state)
         && ngx_http_cache_purge_get_flag(r,
                                          NGX_HTTP_CACHE_PURGE_PROPAGATION) == 1
@@ -888,7 +888,7 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
         ngx_add_timer(&ctx->event, 1);
     }
 
-    rc = main->create[protocol](r);
+    rc = main->upstream[i].create(r);
 
     if (rc == NGX_OK && ctx != NULL && ctx->lookup == 1) {
         ctx->header = r->upstream->request_bufs->buf;
@@ -986,7 +986,7 @@ ngx_http_cache_purge_send_filter(void *data, ngx_chain_t *in)
 #endif
     }
 
-    if (main->create[0](r) != NGX_OK) {
+    if (main->upstream[NGX_HTTP_CACHE_PURGE_PROXY].create(r) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1256,7 +1256,7 @@ ngx_http_cache_purge_subrequest_done(ngx_http_request_t *r, void *data,
 }
 
 
-static ngx_int_t
+ngx_int_t
 ngx_http_cache_purge_propagation_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
@@ -1270,7 +1270,7 @@ ngx_http_cache_purge_propagation_variable(ngx_http_request_t *r,
 
     *v = ngx_http_variable_null_value;
 
-    if (ngx_http_cache_purge_get_protocol(r) != 0
+    if (ngx_http_cache_purge_get_protocol(r) != NGX_HTTP_CACHE_PURGE_PROXY
         || ngx_http_cache_purge_get_flag(r,
                                          NGX_HTTP_CACHE_PURGE_PROPAGATION) != 1)
     {
@@ -1338,7 +1338,7 @@ ngx_http_cache_purge_proxy_request_filter(ngx_http_request_t *r,
     ngx_str_t                  names[2];
     ngx_http_variable_value_t  value[2];
 
-    if (ngx_http_cache_purge_get_protocol(r) != 0) {
+    if (ngx_http_cache_purge_get_protocol(r) != NGX_HTTP_CACHE_PURGE_PROXY) {
         return NGX_DECLINED;
     }
 
@@ -1662,7 +1662,7 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
 
     enabled = 0;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < NGX_HTTP_CACHE_PURGE_PROTOCOLS; i++) {
         enabled |= ngx_http_cache_purge_get_flag(r, i) == 1;
     }
 
@@ -1947,223 +1947,43 @@ ngx_http_cache_purge_api_handler(ngx_http_request_t *r)
 
 
 ngx_int_t
-ngx_http_cache_purge_add_variables(ngx_conf_t *cf)
-{
-    static ngx_str_t  names[] = {
-        ngx_string("cache_purge_proxy_guard"),
-        ngx_string("cache_purge_fastcgi_guard"),
-        ngx_string("cache_purge_scgi_guard"),
-        ngx_string("cache_purge_uwsgi_guard"),
-        ngx_string("cache_purge_propagation_time"),
-        ngx_string("cache_purge_propagation_action")
-    };
-
-    ngx_uint_t            i;
-    ngx_http_variable_t  *v;
-
-    for (i = 0; i < 6; i++) {
-        v = ngx_http_add_variable(cf, &names[i], NGX_HTTP_VAR_NOCACHEABLE);
-
-        if (v == NULL) {
-            return NGX_ERROR;
-        }
-
-        v->get_handler = i < 4 ? ngx_http_cache_purge_guard_variable :
-                                 ngx_http_cache_purge_propagation_variable;
-        v->data = i < 4 ? i : i - 4;
-    }
-
-    return NGX_OK;
-}
-
-
-static ngx_uint_t
-ngx_http_cache_purge_flag_possible(ngx_http_cache_purge_loc_conf_t *conf,
-    ngx_uint_t n)
-{
-#if (NGX_EXPR)
-    ngx_uint_t                 i;
-    ngx_conf_expr_flag_ctx_t  *values;
-
-    if (conf->flag[n] == NULL || conf->flag[n] == NGX_CONF_UNSET_PTR) {
-        return 0;
-    }
-
-    values = conf->flag[n]->elts;
-
-    for (i = 0; i < conf->flag[n]->nelts; i++) {
-        if (values[i].value == 1) {
-            return 1;
-        }
-    }
-
-    return 0;
-#else
-    return conf->flag[n] == 1;
-#endif
-}
-
-
-ngx_int_t
 ngx_http_cache_purge_init_handlers(ngx_conf_t *cf)
 {
-    void        ***locations;
-    ngx_uint_t     i, j, k, n;
-    ngx_array_t  **slot, *array;
-
-    ngx_module_t                      *module;
-    ngx_command_t                     *cmd;
-    ngx_http_handler_pt               *handler;
-    ngx_http_complex_value_t          *values;
-    ngx_http_core_main_conf_t         *core;
-    ngx_http_cache_purge_loc_conf_t   *conf;
-    ngx_http_cache_purge_main_conf_t  *main;
-    ngx_http_compile_complex_value_t   compile;
-    static const char                 *bypass[] = {
-        "proxy_cache_bypass",
-        "fastcgi_cache_bypass",
-        "scgi_cache_bypass",
-        "uwsgi_cache_bypass"
-    };
-    static ngx_str_t                   guard[] = {
-        ngx_string("$cache_purge_proxy_guard"),
-        ngx_string("$cache_purge_fastcgi_guard"),
-        ngx_string("$cache_purge_scgi_guard"),
-        ngx_string("$cache_purge_uwsgi_guard")
-    };
+    ngx_http_handler_pt                *handler;
+    ngx_http_core_main_conf_t          *core;
 #if (NGX_HTTP_PROXY_FILTER)
     ngx_http_proxy_filter_pt           *filter;
     ngx_http_proxy_filter_main_conf_t  *filters;
-
 #endif
 
-    main = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
-    locations = main->locations.elts;
-
-    for (k = 0; k < main->locations.nelts; k++) {
-        conf = locations[k][ngx_http_cache_purge_module.ctx_index];
-
-        for (i = 0; i < 4; i++) {
-            if (ngx_http_cache_purge_flag_possible(conf, i)
-                && main->path == NULL)
-            {
-                ngx_conf_log_error(
-                    NGX_LOG_EMERG, cf, 0,
-                    "cache purge locations require "
-                    "cache_purge_index_store and cache_purge_state_zone");
-
-                return NGX_ERROR;
-            }
-        }
-    }
-
-    if (main->path == NULL) {
-        return NGX_OK;
-    }
-
-    for (i = 0; i < 4; i++) {
-        ngx_memzero(&compile, sizeof(compile));
-        compile.cf = cf;
-        compile.value = &guard[i];
-        compile.complex_value = &main->guard[i];
-
-        if (ngx_http_compile_complex_value(&compile) != NGX_OK) {
-            return NGX_ERROR;
-        }
-    }
-
-    for (i = 0; cf->cycle->modules[i]; i++) {
-        module = cf->cycle->modules[i];
-
-        if (module->type != NGX_HTTP_MODULE || module->commands == NULL) {
-            continue;
-        }
-
-        for (cmd = module->commands; cmd->name.len; cmd++) {
-            for (j = 0; j < 4; j++) {
-                if (ngx_http_cache_purge_equal(cmd->name, bypass[j])) {
-                    break;
-                }
-            }
-
-            if (j == 4 || cmd->set != ngx_http_set_predicate_slot
-                || cmd->conf != NGX_HTTP_LOC_CONF_OFFSET)
-            {
-                continue;
-            }
-
-            main->protocol[j] = (ngx_buf_tag_t) module;
-
-            for (k = 0; k < main->locations.nelts; k++) {
-                conf = locations[k][ngx_http_cache_purge_module.ctx_index];
-
-                if (!ngx_http_cache_purge_flag_possible(conf, j)) {
-                    continue;
-                }
-
-                slot =
-                    (ngx_array_t **) ((u_char *) locations[k][module->ctx_index]
-                                      + cmd->offset);
-
-                if (*slot && *slot != NGX_CONF_UNSET_PTR && (*slot)->nelts) {
-                    values = (*slot)->elts;
-
-                    if (values[0].values == main->guard[j].values) {
-                        continue;
-                    }
-                }
-
-                n = *slot && *slot != NGX_CONF_UNSET_PTR ? (*slot)->nelts : 0;
-                array = ngx_array_create(cf->pool, n + 1, sizeof(*values));
-
-                if (array == NULL) {
-                    return NGX_ERROR;
-                }
-
-                values = ngx_array_push_n(array, n + 1);
-
-                if (values == NULL) {
-                    return NGX_ERROR;
-                }
-
-                values[0] = main->guard[j];
-
-                if (n) {
-                    ngx_memcpy(values + 1, (*slot)->elts, n * sizeof(*values));
-                }
-
-                *slot = array;
-            }
-        }
-    }
-
     core = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
-    handler =
-        ngx_array_push(&core->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
 
+    handler = ngx_array_push(&core->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
     if (handler == NULL) {
         return NGX_ERROR;
     }
 
     *handler = ngx_http_cache_purge_handler;
-    handler = ngx_array_push(&core->phases[NGX_HTTP_LOG_PHASE].handlers);
 
+    handler = ngx_array_push(&core->phases[NGX_HTTP_LOG_PHASE].handlers);
     if (handler == NULL) {
         return NGX_ERROR;
     }
 
     *handler = ngx_http_cache_purge_log_handler;
-#if (NGX_HTTP_PROXY_FILTER)
-    filters =
-        ngx_http_conf_get_module_main_conf(cf, ngx_http_proxy_filter_module);
-    filter = ngx_array_push(&filters->phases[NGX_HTTP_PROXY_REQUEST_FILTER]);
 
+#if (NGX_HTTP_PROXY_FILTER)
+    filters = ngx_http_conf_get_module_main_conf(cf,
+                                                 ngx_http_proxy_filter_module);
+
+    filter = ngx_array_push(&filters->phases[NGX_HTTP_PROXY_REQUEST_FILTER]);
     if (filter == NULL) {
         return NGX_ERROR;
     }
 
     *filter = ngx_http_cache_purge_proxy_request_filter;
 #endif
+
     ngx_http_next_header_filter = ngx_http_top_header_filter;
     ngx_http_top_header_filter = ngx_http_cache_purge_header_filter;
 
