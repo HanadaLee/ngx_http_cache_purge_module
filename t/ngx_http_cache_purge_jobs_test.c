@@ -32,7 +32,8 @@ static void ngx_http_cache_purge_close(ngx_http_cache_rocksdb_t **store,
     ngx_http_cache_purge_catalog_t *catalog, ngx_http_cache_purge_jobs_t *jobs);
 
 
-static unsigned  ngx_http_cache_purge_checks;
+static unsigned   ngx_http_cache_purge_checks;
+static ngx_log_t  ngx_http_cache_purge_log;
 
 #define ngx_expect(test)                                                      \
     do {                                                                      \
@@ -74,6 +75,7 @@ ngx_http_cache_purge_apply(void *data,
     ngx_http_cache_purge_test_t  *test;
 #if (NGX_HTTP_CACHE_PURGE_NATIVE_TEST)
     ngx_int_t                           rc;
+    ngx_log_t                           log;
     ngx_http_cache_purge_native_file_t  result;
     char                                name[512];
 
@@ -108,8 +110,10 @@ ngx_http_cache_purge_apply(void *data,
 #if (NGX_HTTP_CACHE_PURGE_NATIVE_TEST)
     snprintf(name, sizeof(name), "%.*s/%.*s", (int) entry->root.len,
              entry->root.data, (int) entry->path.len, entry->path.data);
-    rc = ngx_http_cache_purge_native_file(
-        name, action == NGX_HTTP_CACHE_PURGE_INVALIDATE, entry->uniq, &result);
+    ngx_memzero(&log, sizeof(log));
+    rc = ngx_http_cache_purge_native_file((u_char *) name,
+                        action == NGX_HTTP_CACHE_PURGE_INVALIDATE,
+                        entry->uniq, &result, &log);
 
     if (rc == NGX_DECLINED) {
         return result.error == NGX_ENOENT ? NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND :
@@ -199,9 +203,13 @@ ngx_http_cache_purge_open(const char *path, ngx_http_cache_rocksdb_t **store,
     ngx_http_cache_rocksdb_init_options(&options);
     ngx_expect(ngx_http_cache_rocksdb_open(path, &options, store, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(*store, catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(*store,
+                                                 &ngx_http_cache_purge_log,
+                                                 catalog, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_jobs_open(*store, *catalog, jobs, &error)
+    ngx_expect(ngx_http_cache_purge_jobs_open(*store, *catalog,
+                                              &ngx_http_cache_purge_log, jobs,
+                                              &error)
                == 0);
 }
 
@@ -221,7 +229,7 @@ ngx_http_cache_purge_close(ngx_http_cache_rocksdb_t **store,
 int
 ngx_http_cache_purge_test_main(void)
 {
-    int                              duplicate, rc, status;
+    int                              rc, status;
     pid_t                            child;
     size_t                           removed;
     uint64_t                         written, synced;
@@ -270,22 +278,22 @@ ngx_http_cache_purge_test_main(void)
                                      "http://a.test/docs/",
                                      NGX_HTTP_CACHE_PURGE_DELETE);
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error) == 0
-        && !duplicate);
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error) == 0
+        && !output.done && output.retain_until == input.retain_until);
     ngx_expect(
         ngx_http_cache_rocksdb_durability(store, &written, &synced, &error)
         == 0
         && written == synced && written != 0);
     input.retain_until = 999;
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error) == 0
-        && duplicate);
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error) == 0
+        && output.retain_until == 320);
     ngx_expect(ngx_http_cache_purge_job_get(jobs, input.id, &output, &error)
                == 0
                && output.retain_until == 320);
     input.action = NGX_HTTP_CACHE_PURGE_INVALIDATE;
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == NGX_HTTP_CACHE_ROCKSDB_CONFLICT);
     input.action = NGX_HTTP_CACHE_PURGE_DELETE;
     ngx_expect(ngx_http_cache_purge_job_next(jobs, NULL, &output, &error) == 0
@@ -330,6 +338,10 @@ ngx_http_cache_purge_test_main(void)
         ngx_http_cache_rocksdb_durability(store, &written, &synced, &error)
         == 0
         && written == synced);
+    ngx_expect(ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
+               == 0
+               && output.done && output.visited == 10 && output.affected == 8
+               && output.skipped == 2 && output.retain_until == 320);
     i = test.calls;
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 205, 64,
                                              ngx_http_cache_purge_apply, &test,
@@ -358,8 +370,8 @@ ngx_http_cache_purge_test_main(void)
     input.issued = 300;
     input.select.misc = ngx_http_cache_purge_text("a");
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error) == 0
-        && !duplicate);
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error) == 0
+        && !output.done && output.retain_until == input.retain_until);
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 301, 64,
                                              ngx_http_cache_purge_apply, &test,
                                              &output, &error)
@@ -393,7 +405,7 @@ ngx_http_cache_purge_test_main(void)
                == 0);
     i = test.calls;
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == 0);
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 301, 64,
                                              ngx_http_cache_purge_apply, &test,
@@ -422,7 +434,7 @@ ngx_http_cache_purge_test_main(void)
     input.select.misc.data = (const unsigned char *) binary;
     input.select.misc.len = sizeof(binary);
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == 0);
     ngx_expect(ngx_http_cache_purge_job_get(jobs, input.id, &output, &error)
                == 0
@@ -432,7 +444,7 @@ ngx_http_cache_purge_test_main(void)
                && memcmp(output.select.misc.data, binary, 3) == 0);
     input.select.value.len++;
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == NGX_HTTP_CACHE_ROCKSDB_INVALID);
     input.select.value.len--;
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 300, 0,
@@ -452,7 +464,7 @@ ngx_http_cache_purge_test_main(void)
                                          "http://empty.test/",
                                          NGX_HTTP_CACHE_PURGE_DELETE);
         ngx_expect(
-            ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+            ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
             == 0);
     }
 
@@ -495,7 +507,7 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(rc == NGX_HTTP_CACHE_ROCKSDB_DONE);
     ngx_http_cache_purge_scan_close(scan);
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == 0);
     i = test.calls;
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 301, 3,
@@ -522,7 +534,7 @@ ngx_http_cache_purge_test_main(void)
     input = ngx_http_cache_purge_job(10, NGX_HTTP_CACHE_PURGE_SELECT_PREFIX,
                                      text, NGX_HTTP_CACHE_PURGE_DELETE);
     ngx_expect(
-        ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error)
+        ngx_http_cache_purge_job_submit(jobs, &input, &output, &error)
         == 0);
     ngx_expect(ngx_http_cache_purge_job_step(jobs, input.id, 330, 1,
                                              ngx_http_cache_purge_apply, &test,
@@ -555,7 +567,7 @@ ngx_http_cache_purge_test_main(void)
         input =
             ngx_http_cache_purge_job(8, NGX_HTTP_CACHE_PURGE_SELECT_HOST,
                                      "a.test", NGX_HTTP_CACHE_PURGE_DELETE);
-        rc = ngx_http_cache_purge_job_submit(jobs, &input, &duplicate, &error);
+        rc = ngx_http_cache_purge_job_submit(jobs, &input, &output, &error);
 
         if (rc != 0) {
             _exit(2);

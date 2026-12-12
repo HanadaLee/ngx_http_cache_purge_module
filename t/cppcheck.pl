@@ -24,12 +24,14 @@ my @commands = map {
     {directory => $nginx, file => "$root/$_.c",
      arguments => ['gcc', '-std=gnu89', @includes, '-c', "$root/$_.c"]}
 } @units;
-push @commands, {
-    directory => $nginx, file => "$root/t/ngx_http_cache_purge_state_test.c",
-    arguments => ['gcc', '-std=gnu89', @includes,
-                  '-Dngx_http_cache_purge_test_main=main', '-c',
-                  "$root/t/ngx_http_cache_purge_state_test.c"]
-};
+for my $suite (qw(catalog jobs state)) {
+    my $file = "$root/t/ngx_http_cache_purge_${suite}_test.c";
+    push @commands, {
+        directory => $nginx, file => $file,
+        arguments => ['gcc', '-std=gnu89', @includes,
+                      '-Dngx_http_cache_purge_test_main=main', '-c', $file]
+    };
+}
 # The shared-state test links the native allocator, including its debug trap.
 push @commands, {
     directory => $nginx, file => "$nginx/src/core/ngx_slab.c",

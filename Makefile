@@ -3,14 +3,14 @@
 BUILD_DIR ?= /tmp/ngx-http-cache-purge-build
 REPORT_DIR ?= /tmp/ngx-http-cache-purge-results
 JOBS ?= 2
-HTTP_OPTIONS ?= --dynamic
+HTTP_OPTIONS ?=
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 .PHONY: help build test test-http test-sanitize
 
 help:
-	@echo "build          Build embedded backend libraries and tests"
-	@echo "test           Run backend tests (BUILD_DIR, REPORT_DIR, JOBS)"
-	@echo "test-http      Run backend, native, four-protocol and propagation suites; set NGINX_SOURCE"
+	@echo "build          Build the RocksDB library and tests"
+	@echo "test           Run RocksDB tests (BUILD_DIR, REPORT_DIR, JOBS)"
+	@echo "test-http      Run RocksDB, index, job, native, four-protocol and propagation suites; set NGINX_SOURCE"
 	@echo "test-sanitize  Run the same suites with ASan/UBSan"
 	@echo "Choose a new REPORT_DIR for each run; stale reports are rejected."
 

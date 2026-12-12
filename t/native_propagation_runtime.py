@@ -62,7 +62,12 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('ETag', etag)
         self.send_header('Cache-Control', 'max-age=3600')
-        self.send_header('Cache-Tag', 'known')
+        if self.path == '/tag-union':
+            self.send_header('Vary', 'X-Variant')
+            variant = self.headers['X-Variant']
+            self.send_header('Cache-Tag', ','.join(f'{variant}-{i}' for i in range(73)))
+        else:
+            self.send_header('Cache-Tag', 'known')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -124,7 +129,7 @@ def hit(tier, path, headers=None):
         time.sleep(.01)
 
 
-def submit(path, action, kind='url', namespace='', local=False):
+def submit(path, action, kind='url', namespace='', local=False, tags='aaa-absent, known'):
     time.sleep(1.05)
     endpoint = '/local' if local and not args.expr else '/control'
     result = request('l1', endpoint, 'PURGE', {
@@ -132,7 +137,7 @@ def submit(path, action, kind='url', namespace='', local=False):
         'X-Target': path,
         'X-Test-Namespace': namespace,
         'X-Cache-Purge-Action': action, 'X-Cache-Purge-Type': kind,
-        'X-Cache-Purge-Tags': 'aaa-absent, known'})
+        'X-Cache-Purge-Tags': tags})
     assert result['status'] == 202, result
     operation = json.loads(result['body'])
     deadline = time.monotonic() + 5
@@ -452,6 +457,17 @@ http {{
         assert state['calls'][-1]['body_sha256'] == hashlib.sha256(payload).hexdigest()
         assert state['calls'][-1]['Transfer-Encoding'] == 'chunked'
         checks.append('unbuffered chunked request body survives asynchronous lookup and both proxy tiers')
+
+    # The union exceeds one response's TAG limit and ends in a partial batch.
+    path = '/tag-union'
+    for variant in ('first', 'second'):
+        hit('l1', path, {'X-Variant': variant})
+    operation = submit(path, 'delete', 'tag', tags='second-72')
+    result = request('l1', path, headers={'X-Variant': 'third'})
+    assert result['cache'] == 'MISS', result
+    seen = parent_log(path)
+    assert seen['time'] == str(operation['effective_at']) and seen['action'] == 'delete', seen
+    checks.append('TAG lookup covers the final partial batch across more than 128 Vary associations')
 
     for number in range(32):
         with socket.create_connection(('127.0.0.1', ports['l1']), timeout=2) as connection:

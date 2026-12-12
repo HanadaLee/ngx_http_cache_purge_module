@@ -118,6 +118,11 @@ jobs:
         run: |
           cmake -S . -B /tmp/cache-valgrind -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_PURGE_STORE_TESTS=ON
           cmake --build /tmp/cache-valgrind --parallel 2
+          sh t/download.sh https://nginx.org/download/nginx-1.31.8.tar.gz /tmp/nginx-valgrind.tar.gz
+          mkdir /tmp/nginx-valgrind
+          tar -xzf /tmp/nginx-valgrind.tar.gz --strip-components=1 -C /tmp/nginx-valgrind
+          (cd /tmp/nginx-valgrind && ./configure --without-http_rewrite_module --without-http_gzip_module)
+          make -C t index-tests NGINX_SOURCE=/tmp/nginx-valgrind BUILD_DIR=/tmp/cache-valgrind
           mkdir -p t/test-results
           for suite in store catalog jobs; do
             valgrind --error-exitcode=99 --leak-check=full --errors-for-leak-kinds=definite,indirect \

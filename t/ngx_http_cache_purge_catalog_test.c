@@ -346,8 +346,9 @@ ngx_http_cache_purge_test_walk(ngx_http_cache_purge_catalog_t *catalog)
 int
 ngx_http_cache_purge_test_main(void)
 {
+    ngx_log_t                          log;
     ngx_http_cache_rocksdb_t          *store;
-    ngx_http_cache_purge_scan_t       *scan;
+    ngx_http_cache_purge_scan_t       *scan, *other;
     ngx_http_cache_purge_entry_t       entry, current;
     ngx_http_cache_purge_select_t      select;
     ngx_http_cache_purge_catalog_t    *catalog;
@@ -363,6 +364,7 @@ ngx_http_cache_purge_test_main(void)
     int                                rc;
     size_t                             i, count, removed;
 
+    ngx_memzero(&log, sizeof(log));
     ngx_expect(mkdtemp(path) != NULL);
     ngx_http_cache_rocksdb_init_options(&options);
     options.cache_bytes = 8 * 1024 * 1024;
@@ -371,7 +373,8 @@ ngx_http_cache_purge_test_main(void)
     catalog = NULL;
     ngx_expect(ngx_http_cache_rocksdb_open(path, &options, &store, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(store, &catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(store, &log, &catalog,
+                                                 &error)
                == 0);
 
     ngx_http_cache_purge_test_entry(&entry, 99);
@@ -425,8 +428,40 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(ngx_http_cache_purge_scan_next(scan, &current, &error) == 0);
     ngx_expect(current.tag_count == 0 && current.url.data == NULL
                && current.misc.data == NULL);
-    memcpy(saved, current.id, 24);
+    ngx_memcpy(saved, current.id, 24);
+
+    /* A second scan must not consume the first scan's cursor. */
+    ngx_expect(ngx_http_cache_purge_scan_open(catalog, &select,
+                                              ngx_http_cache_purge_text(""), 0,
+                                              0, &other, &error)
+               == 0);
+    ngx_expect(ngx_http_cache_purge_scan_next(other, &current, &error) == 0);
+    ngx_expect(ngx_memcmp(saved, current.id, 24) == 0);
+    ngx_http_cache_purge_scan_close(other);
+    ngx_expect(ngx_http_cache_purge_scan_next(scan, &current, &error)
+               == NGX_HTTP_CACHE_ROCKSDB_DONE);
     ngx_http_cache_purge_scan_close(scan);
+
+    /* A rejected selector must not leak its cursor or a stale bookmark. */
+    select.type = NGX_HTTP_CACHE_PURGE_SELECT_TAG;
+    select.value = ngx_http_cache_purge_text("new-000,");
+    ngx_expect(ngx_http_cache_purge_scan_open(catalog, &select,
+                                              ngx_http_cache_purge_text(""), 0,
+                                              0, &scan, &error)
+               == NGX_HTTP_CACHE_ROCKSDB_INVALID);
+    ngx_expect(scan == NULL);
+    select.value = ngx_http_cache_purge_text("absent");
+    ngx_expect(ngx_http_cache_purge_scan_open(catalog, &select,
+                                              ngx_http_cache_purge_text(""), 0,
+                                              0, &scan, &error)
+               == 0);
+    ngx_expect(ngx_http_cache_purge_scan_next(scan, &current, &error)
+               == NGX_HTTP_CACHE_ROCKSDB_DONE);
+    bookmark = ngx_http_cache_purge_scan_bookmark(scan);
+    ngx_expect(bookmark.len == 3
+               && ngx_memcmp(bookmark.data, "\0\0\0", 3) == 0);
+    ngx_http_cache_purge_scan_close(scan);
+
     entry.tag_count = 129;
     ngx_expect(ngx_http_cache_purge_catalog_put(catalog, &entry, &error)
                == NGX_HTTP_CACHE_ROCKSDB_INVALID);
@@ -606,7 +641,8 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(ngx_http_cache_rocksdb_close(&store, &error) == 0);
     ngx_expect(ngx_http_cache_rocksdb_open(path, &options, &store, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(store, &catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(store, &log, &catalog,
+                                                 &error)
                == 0);
     count = ngx_http_cache_purge_test_scan(
         catalog, NGX_HTTP_CACHE_PURGE_SELECT_PREFIX, "", "", "", 0, 0, 0, ids);
@@ -727,7 +763,8 @@ ngx_http_cache_purge_test_main(void)
     legacy.value = ngx_http_cache_purge_text("14");
     ngx_expect(ngx_http_cache_rocksdb_write(store, &legacy, 1, NULL, 0, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(store, &catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(store, &log, &catalog,
+                                                 &error)
                == NGX_HTTP_CACHE_ROCKSDB_SCHEMA);
     ngx_expect(catalog == NULL);
     ngx_expect(ngx_http_cache_purge_test_rows(
@@ -744,7 +781,8 @@ ngx_http_cache_purge_test_main(void)
     legacy.value = ngx_http_cache_purge_text("1");
     ngx_expect(ngx_http_cache_rocksdb_write(store, &legacy, 1, NULL, 0, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(store, &catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(store, &log, &catalog,
+                                                 &error)
                == NGX_HTTP_CACHE_ROCKSDB_SCHEMA);
     ngx_expect(catalog == NULL);
     ngx_expect(ngx_http_cache_rocksdb_close(&store, &error) == 0);

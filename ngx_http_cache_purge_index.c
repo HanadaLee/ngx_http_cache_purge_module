@@ -5,28 +5,27 @@
 
 
 #include "ngx_http_cache_purge_internal.h"
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
 
 
 #define NGX_HTTP_CACHE_PURGE_ARENA  (1024 * 1024)
 #define NGX_HTTP_CACHE_PURGE_ROWS   2048
-#define NGX_HTTP_CACHE_PURGE_TEXT   32768
 
 
 typedef ngx_http_cache_rocksdb_bytes_t  ngx_http_cache_purge_bytes_t;
 
 struct ngx_http_cache_purge_catalog_s {
     ngx_http_cache_rocksdb_t          *store;
-    ngx_http_cache_rocksdb_mutation_t  rows[NGX_HTTP_CACHE_PURGE_ROWS];
-    unsigned char                     *arena;
-    unsigned char                      scratch[65536];
+    ngx_log_t                         *log;
+    ngx_http_cache_purge_scan_t       *free_scan;
     size_t                             used;
     size_t                             count;
     uint64_t                           next;
     int                                status;
     ngx_http_cache_rocksdb_error_t    *error;
+
+    ngx_http_cache_rocksdb_mutation_t  rows[NGX_HTTP_CACHE_PURGE_ROWS];
+    u_char                             scratch[65536];
+    u_char                             arena[NGX_HTTP_CACHE_PURGE_ARENA];
 };
 
 
@@ -45,9 +44,6 @@ struct ngx_http_cache_purge_scan_s {
     ngx_http_cache_rocksdb_cursor_t  *outer;
     ngx_http_cache_rocksdb_cursor_t  *inner;
     ngx_http_cache_rocksdb_cf_e       cf;
-    unsigned char                     outer_key[NGX_HTTP_CACHE_PURGE_TEXT + 10];
-    unsigned char                     inner_key[49];
-    unsigned char                     token[NGX_HTTP_CACHE_PURGE_TEXT + 62];
     size_t                            outer_length;
     size_t                            inner_length;
     uint64_t                          now;
@@ -58,6 +54,10 @@ struct ngx_http_cache_purge_scan_s {
     unsigned char                     tag_kind;
     int                               retained;
     int                               nested;
+
+    u_char                            outer_key[NGX_HTTP_CACHE_PURGE_TEXT + 10];
+    u_char                            inner_key[49];
+    u_char                            token[NGX_HTTP_CACHE_PURGE_TEXT + 62];
 };
 
 
@@ -67,16 +67,10 @@ static void ngx_http_cache_purge_catalog_begin(
     ngx_http_cache_purge_catalog_t *c, ngx_http_cache_rocksdb_error_t *error);
 static unsigned char *ngx_http_cache_purge_catalog_alloc(
     ngx_http_cache_purge_catalog_t *c, size_t length);
-static uint64_t ngx_http_cache_purge_catalog_number(const unsigned char *p,
-    size_t length);
-static unsigned char *ngx_http_cache_purge_catalog_encode(unsigned char *p,
-    uint64_t value, size_t length);
 static ngx_http_cache_purge_bytes_t ngx_http_cache_purge_catalog_copy(
     ngx_http_cache_purge_catalog_t *c, const void *data, size_t length);
 static ngx_http_cache_purge_bytes_t ngx_http_cache_purge_catalog_id(
     ngx_http_cache_purge_catalog_t *c, unsigned char kind, uint64_t id);
-static int ngx_http_cache_purge_catalog_equal(ngx_http_cache_purge_bytes_t a,
-    ngx_http_cache_purge_bytes_t b);
 static ngx_http_cache_purge_bytes_t ngx_http_cache_purge_catalog_read(
     ngx_http_cache_purge_catalog_t *c, ngx_http_cache_rocksdb_cursor_t *view,
     ngx_http_cache_rocksdb_cf_e cf, ngx_http_cache_purge_bytes_t key);
@@ -118,7 +112,14 @@ static void ngx_http_cache_purge_catalog_drop(
 static int ngx_http_cache_purge_catalog_entry(
     ngx_http_cache_purge_catalog_t *c, ngx_http_cache_rocksdb_cursor_t *view,
     const unsigned char id[24], ngx_http_cache_purge_entry_t *entry,
-    int file_only, ngx_http_cache_purge_scan_t *scan);
+    int file_only, ngx_http_cache_purge_scan_t *scan,
+    ngx_http_cache_rocksdb_buffer_t *record);
+static int ngx_http_cache_purge_catalog_load(ngx_http_cache_purge_catalog_t *c,
+    const unsigned char id[24], uint64_t expected,
+    ngx_http_cache_purge_bytes_t *key, ngx_http_cache_purge_row_t *row);
+static int ngx_http_cache_purge_catalog_delete(
+    ngx_http_cache_purge_catalog_t *c, const unsigned char id[24],
+    ngx_http_cache_purge_bytes_t key, ngx_http_cache_purge_row_t *row);
 static int ngx_http_cache_purge_scan_inner(ngx_http_cache_purge_scan_t *scan,
     uint64_t url, ngx_http_cache_purge_bytes_t after,
     ngx_http_cache_rocksdb_error_t *error);
@@ -130,46 +131,6 @@ static const unsigned char           ngx_http_cache_purge_kinds[] = "UHNMRZ";
 static ngx_http_cache_purge_bytes_t  ngx_http_cache_purge_empty = { NULL, 0 };
 
 
-int
-ngx_http_cache_purge_select_tags(ngx_http_cache_purge_bytes_t value,
-    ngx_http_cache_purge_bytes_t *tags, size_t *count)
-{
-    size_t  i, start;
-
-    *count = 0;
-
-    if (value.len == 0 || value.data == NULL
-        || value.len > NGX_HTTP_CACHE_PURGE_TAG_LIST_MAX)
-    {
-        return NGX_HTTP_CACHE_ROCKSDB_INVALID;
-    }
-
-    for (start = 0, i = 0; i <= value.len; i++) {
-        if (i != value.len && value.data[i] != ',') {
-            if (value.data[i] == 0 || value.data[i] == '\r'
-                || value.data[i] == '\n')
-            {
-                return NGX_HTTP_CACHE_ROCKSDB_INVALID;
-            }
-
-            continue;
-        }
-
-        if (i == start || i - start > NGX_HTTP_CACHE_PURGE_TAG_LENGTH
-            || *count == NGX_HTTP_CACHE_PURGE_TAG_SELECT)
-        {
-            return NGX_HTTP_CACHE_ROCKSDB_INVALID;
-        }
-
-        tags[*count].data = value.data + start;
-        tags[(*count)++].len = i - start;
-        start = i + 1;
-    }
-
-    return 0;
-}
-
-
 static int
 ngx_http_cache_purge_catalog_error(ngx_http_cache_purge_catalog_t *c, int code,
     const char *message)
@@ -179,8 +140,8 @@ ngx_http_cache_purge_catalog_error(ngx_http_cache_purge_catalog_t *c, int code,
 
         if (c->error != NULL) {
             c->error->code = code;
-            snprintf(c->error->message, sizeof(c->error->message), "%s",
-                     message);
+            ngx_cpystrn((u_char *) c->error->message, (u_char *) message,
+                        sizeof(c->error->message));
         }
     }
 
@@ -198,7 +159,7 @@ ngx_http_cache_purge_catalog_begin(ngx_http_cache_purge_catalog_t *c,
     c->error = error;
 
     if (error != NULL) {
-        memset(error, 0, sizeof(*error));
+        ngx_memzero(error, sizeof(*error));
     }
 }
 
@@ -227,33 +188,6 @@ ngx_http_cache_purge_catalog_alloc(ngx_http_cache_purge_catalog_t *c,
 }
 
 
-static uint64_t
-ngx_http_cache_purge_catalog_number(const unsigned char *p, size_t length)
-{
-    uint64_t  value;
-
-    value = 0;
-
-    while (length--) {
-        value = (value << 8) | *p++;
-    }
-
-    return value;
-}
-
-
-static unsigned char *
-ngx_http_cache_purge_catalog_encode(unsigned char *p, uint64_t value,
-    size_t length)
-{
-    while (length) {
-        *p++ = (unsigned char) (value >> (--length * 8));
-    }
-
-    return p;
-}
-
-
 static ngx_http_cache_purge_bytes_t
 ngx_http_cache_purge_catalog_copy(ngx_http_cache_purge_catalog_t *c,
     const void *data, size_t length)
@@ -268,7 +202,7 @@ ngx_http_cache_purge_catalog_copy(ngx_http_cache_purge_catalog_t *c,
     }
 
     if (length != 0) {
-        memcpy(p, data, length);
+        ngx_memcpy(p, data, length);
     }
 
     value.data = p;
@@ -285,18 +219,9 @@ ngx_http_cache_purge_catalog_id(ngx_http_cache_purge_catalog_t *c,
     unsigned char  key[9];
 
     key[0] = kind;
-    ngx_http_cache_purge_catalog_encode(key + 1, id, 8);
+    ngx_http_cache_purge_write_uint(key + 1, id, 8);
 
     return ngx_http_cache_purge_catalog_copy(c, key, sizeof(key));
-}
-
-
-static int
-ngx_http_cache_purge_catalog_equal(ngx_http_cache_purge_bytes_t a,
-    ngx_http_cache_purge_bytes_t b)
-{
-    return a.len == b.len
-           && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
 }
 
 
@@ -316,7 +241,7 @@ ngx_http_cache_purge_catalog_read(ngx_http_cache_purge_catalog_t *c,
     if (view == NULL) {
         for (i = c->count; i != 0; i--) {
             if (c->rows[i - 1].cf == cf
-                && ngx_http_cache_purge_catalog_equal(c->rows[i - 1].key, key))
+                && ngx_http_cache_purge_bytes_equal(c->rows[i - 1].key, key))
             {
                 return c->rows[i - 1].type == NGX_HTTP_CACHE_ROCKSDB_DELETE ?
                            ngx_http_cache_purge_empty :
@@ -364,7 +289,7 @@ ngx_http_cache_purge_catalog_set(ngx_http_cache_purge_catalog_t *c,
 
     for (i = 0; i < c->count; i++) {
         if (c->rows[i].cf == cf
-            && ngx_http_cache_purge_catalog_equal(c->rows[i].key, key))
+            && ngx_http_cache_purge_bytes_equal(c->rows[i].key, key))
         {
             break;
         }
@@ -425,7 +350,7 @@ ngx_http_cache_purge_catalog_word(ngx_http_cache_purge_catalog_t *c,
     p[1] = kind;
 
     if (value.len != 0) {
-        memcpy(p + 2, value.data, value.len);
+        ngx_memcpy(p + 2, value.data, value.len);
     }
 
     key.data = p;
@@ -448,10 +373,10 @@ ngx_http_cache_purge_catalog_scope(ngx_http_cache_purge_catalog_t *c,
         return ngx_http_cache_purge_empty;
     }
 
-    ngx_http_cache_purge_catalog_encode(p, namespace_id, 8);
+    ngx_http_cache_purge_write_uint(p, namespace_id, 8);
 
     if (value.len != 0) {
-        memcpy(p + 8, value.data, value.len);
+        ngx_memcpy(p + 8, value.data, value.len);
     }
 
     scoped.data = p;
@@ -504,14 +429,14 @@ ngx_http_cache_purge_catalog_reference(ngx_http_cache_purge_catalog_t *c,
         *p = kind;
 
         if (value.len != 0) {
-            memcpy(p + 1, value.data, value.len);
+            ngx_memcpy(p + 1, value.data, value.len);
         }
 
         encoded.data = p;
         encoded.len = value.len + 1;
         ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_DEFAULT,
                                          reverse, encoded, 0);
-        ngx_http_cache_purge_catalog_encode(raw, id, 8);
+        ngx_http_cache_purge_write_uint(raw, id, 8);
         number = ngx_http_cache_purge_catalog_copy(c, raw, 8);
         reverse = ngx_http_cache_purge_catalog_copy(c, "M:next", 6);
         ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_DEFAULT,
@@ -525,8 +450,8 @@ ngx_http_cache_purge_catalog_reference(ngx_http_cache_purge_catalog_t *c,
             return 0;
         }
 
-        id = ngx_http_cache_purge_catalog_number(old.data, 8);
-        count = ngx_http_cache_purge_catalog_number(old.data + 8, 8);
+        id = ngx_http_cache_purge_read_uint(old.data, 8);
+        count = ngx_http_cache_purge_read_uint(old.data + 8, 8);
 
         if (id == 0 || count == 0 || (add && count == UINT64_MAX)) {
             ngx_http_cache_purge_catalog_error(c,
@@ -538,8 +463,8 @@ ngx_http_cache_purge_catalog_reference(ngx_http_cache_purge_catalog_t *c,
     }
 
     if (add) {
-        ngx_http_cache_purge_catalog_encode(raw, id, 8);
-        ngx_http_cache_purge_catalog_encode(raw + 8, count + 1, 8);
+        ngx_http_cache_purge_write_uint(raw, id, 8);
+        ngx_http_cache_purge_write_uint(raw + 8, count + 1, 8);
         encoded = ngx_http_cache_purge_catalog_copy(c, raw, sizeof(raw));
         ngx_http_cache_purge_catalog_set(c, cf, key, encoded, 0);
     }
@@ -576,7 +501,7 @@ ngx_http_cache_purge_catalog_release(ngx_http_cache_purge_catalog_t *c,
     value = ngx_http_cache_purge_catalog_read(c, NULL, cf, key);
 
     if (value.len != 16
-        || ngx_http_cache_purge_catalog_number(value.data, 8) != id)
+        || ngx_http_cache_purge_read_uint(value.data, 8) != id)
     {
         ngx_http_cache_purge_catalog_error(c, NGX_HTTP_CACHE_ROCKSDB_CORRUPT,
                                            "dictionary reference mismatch");
@@ -584,7 +509,7 @@ ngx_http_cache_purge_catalog_release(ngx_http_cache_purge_catalog_t *c,
         return;
     }
 
-    count = ngx_http_cache_purge_catalog_number(value.data + 8, 8);
+    count = ngx_http_cache_purge_read_uint(value.data + 8, 8);
 
     if (count == 0) {
         ngx_http_cache_purge_catalog_error(c, NGX_HTTP_CACHE_ROCKSDB_CORRUPT,
@@ -603,8 +528,8 @@ ngx_http_cache_purge_catalog_release(ngx_http_cache_purge_catalog_t *c,
         return;
     }
 
-    ngx_http_cache_purge_catalog_encode(raw, id, 8);
-    ngx_http_cache_purge_catalog_encode(raw + 8, count - 1, 8);
+    ngx_http_cache_purge_write_uint(raw, id, 8);
+    ngx_http_cache_purge_write_uint(raw + 8, count - 1, 8);
     encoded = ngx_http_cache_purge_catalog_copy(c, raw, sizeof(raw));
     ngx_http_cache_purge_catalog_set(c, cf, key, encoded, 0);
 }
@@ -617,7 +542,7 @@ ngx_http_cache_purge_catalog_decode(ngx_http_cache_purge_catalog_t *c,
     size_t                i, length;
     const unsigned char  *p;
 
-    memset(row, 0, sizeof(*row));
+    ngx_memzero(row, sizeof(*row));
 
     if (value.len < 78 || value.data[0] != 1
         || value.data[73] > NGX_HTTP_CACHE_PURGE_TAG_MAX)
@@ -629,7 +554,7 @@ ngx_http_cache_purge_catalog_decode(ngx_http_cache_purge_catalog_t *c,
     p = value.data + 1;
 
     for (i = 0; i < 6; i++, p += 8) {
-        row->fields[i] = ngx_http_cache_purge_catalog_number(p, 8);
+        row->fields[i] = ngx_http_cache_purge_read_uint(p, 8);
 
         if (row->fields[i] == 0) {
             return ngx_http_cache_purge_catalog_error(
@@ -637,9 +562,9 @@ ngx_http_cache_purge_catalog_decode(ngx_http_cache_purge_catalog_t *c,
         }
     }
 
-    row->uniq = ngx_http_cache_purge_catalog_number(p, 8);
-    row->created = ngx_http_cache_purge_catalog_number(p + 8, 8);
-    row->retain_until = ngx_http_cache_purge_catalog_number(p + 16, 8);
+    row->uniq = ngx_http_cache_purge_read_uint(p, 8);
+    row->created = ngx_http_cache_purge_read_uint(p + 8, 8);
+    row->retain_until = ngx_http_cache_purge_read_uint(p + 16, 8);
     p += 24;
     row->tag_count = *p++;
 
@@ -649,10 +574,10 @@ ngx_http_cache_purge_catalog_decode(ngx_http_cache_purge_catalog_t *c,
     }
 
     for (i = 0; i < row->tag_count; i++, p += 8) {
-        row->tags[i] = ngx_http_cache_purge_catalog_number(p, 8);
+        row->tags[i] = ngx_http_cache_purge_read_uint(p, 8);
     }
 
-    length = (size_t) ngx_http_cache_purge_catalog_number(p, 4);
+    length = (size_t) ngx_http_cache_purge_read_uint(p, 4);
     p += 4;
 
     if (length == 0 || length > NGX_HTTP_CACHE_PURGE_TEXT
@@ -688,20 +613,20 @@ ngx_http_cache_purge_catalog_record(ngx_http_cache_purge_catalog_t *c,
     *p++ = 1;
 
     for (i = 0; i < 6; i++) {
-        p = ngx_http_cache_purge_catalog_encode(p, row->fields[i], 8);
+        p = ngx_http_cache_purge_write_uint(p, row->fields[i], 8);
     }
 
-    p = ngx_http_cache_purge_catalog_encode(p, row->uniq, 8);
-    p = ngx_http_cache_purge_catalog_encode(p, row->created, 8);
-    p = ngx_http_cache_purge_catalog_encode(p, row->retain_until, 8);
+    p = ngx_http_cache_purge_write_uint(p, row->uniq, 8);
+    p = ngx_http_cache_purge_write_uint(p, row->created, 8);
+    p = ngx_http_cache_purge_write_uint(p, row->retain_until, 8);
     *p++ = (unsigned char) row->tag_count;
 
     for (i = 0; i < row->tag_count; i++) {
-        p = ngx_http_cache_purge_catalog_encode(p, row->tags[i], 8);
+        p = ngx_http_cache_purge_write_uint(p, row->tags[i], 8);
     }
 
-    p = ngx_http_cache_purge_catalog_encode(p, row->path.len, 4);
-    memcpy(p, row->path.data, row->path.len);
+    p = ngx_http_cache_purge_write_uint(p, row->path.len, 4);
+    ngx_memcpy(p, row->path.data, row->path.len);
 
     return value;
 }
@@ -714,7 +639,7 @@ ngx_http_cache_purge_catalog_file_key(ngx_http_cache_purge_catalog_t *c,
     unsigned char  raw[25];
 
     raw[0] = 'F';
-    memcpy(raw + 1, id, 24);
+    ngx_memcpy(raw + 1, id, 24);
 
     return ngx_http_cache_purge_catalog_copy(c, raw, sizeof(raw));
 }
@@ -729,9 +654,9 @@ ngx_http_cache_purge_catalog_tag_reference(ngx_http_cache_purge_catalog_t *c,
     unsigned char                 raw[25], number[8], *p;
 
     raw[0] = 'K';
-    p = ngx_http_cache_purge_catalog_encode(raw + 1, row->fields[0], 8);
-    p = ngx_http_cache_purge_catalog_encode(p, row->fields[3], 8);
-    ngx_http_cache_purge_catalog_encode(p, tag, 8);
+    p = ngx_http_cache_purge_write_uint(raw + 1, row->fields[0], 8);
+    p = ngx_http_cache_purge_write_uint(p, row->fields[3], 8);
+    ngx_http_cache_purge_write_uint(p, tag, 8);
     key = ngx_http_cache_purge_catalog_copy(c, raw, sizeof(raw));
     value = ngx_http_cache_purge_catalog_read(c, NULL,
                                               NGX_HTTP_CACHE_ROCKSDB_TAG, key);
@@ -742,7 +667,7 @@ ngx_http_cache_purge_catalog_tag_reference(ngx_http_cache_purge_catalog_t *c,
 
     count = value.data == NULL ?
                 0 :
-                ngx_http_cache_purge_catalog_number(value.data, value.len);
+                ngx_http_cache_purge_read_uint(value.data, value.len);
 
     if ((value.data != NULL && (value.len != 8 || count == 0))
         || (drop && count == 0) || (!drop && count == UINT64_MAX))
@@ -754,7 +679,7 @@ ngx_http_cache_purge_catalog_tag_reference(ngx_http_cache_purge_catalog_t *c,
     }
 
     count = drop ? count - 1 : count + 1;
-    ngx_http_cache_purge_catalog_encode(number, count, 8);
+    ngx_http_cache_purge_write_uint(number, count, 8);
     value = ngx_http_cache_purge_catalog_copy(c, number, sizeof(number));
     ngx_http_cache_purge_catalog_set(
         c, NGX_HTTP_CACHE_ROCKSDB_TAG, key,
@@ -772,17 +697,17 @@ ngx_http_cache_purge_catalog_post(ngx_http_cache_purge_catalog_t *c,
     unsigned char                 raw[41], *p;
 
     raw[0] = 'A';
-    p = ngx_http_cache_purge_catalog_encode(raw + 1, row->fields[0], 8);
-    p = ngx_http_cache_purge_catalog_encode(p, row->fields[3], 8);
-    memcpy(p, id, 24);
+    p = ngx_http_cache_purge_write_uint(raw + 1, row->fields[0], 8);
+    p = ngx_http_cache_purge_write_uint(p, row->fields[3], 8);
+    ngx_memcpy(p, id, 24);
     key = ngx_http_cache_purge_catalog_copy(c, raw, 41);
     ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_URL, key,
                                      ngx_http_cache_purge_empty, drop);
 
     raw[0] = 'H';
-    p = ngx_http_cache_purge_catalog_encode(raw + 1, row->fields[1], 8);
-    p = ngx_http_cache_purge_catalog_encode(p, row->fields[0], 8);
-    memcpy(p, id, 24);
+    p = ngx_http_cache_purge_write_uint(raw + 1, row->fields[1], 8);
+    p = ngx_http_cache_purge_write_uint(p, row->fields[0], 8);
+    ngx_memcpy(p, id, 24);
     key = ngx_http_cache_purge_catalog_copy(c, raw, 41);
     ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_URL, key,
                                      ngx_http_cache_purge_empty, drop);
@@ -790,14 +715,14 @@ ngx_http_cache_purge_catalog_post(ngx_http_cache_purge_catalog_t *c,
     for (i = 0; i < row->tag_count; i++) {
         ngx_http_cache_purge_catalog_tag_reference(c, row, row->tags[i], drop);
         raw[0] = 'N';
-        p = ngx_http_cache_purge_catalog_encode(raw + 1, row->fields[2], 8);
-        p = ngx_http_cache_purge_catalog_encode(p, row->tags[i], 8);
-        memcpy(p, id, 24);
+        p = ngx_http_cache_purge_write_uint(raw + 1, row->fields[2], 8);
+        p = ngx_http_cache_purge_write_uint(p, row->tags[i], 8);
+        ngx_memcpy(p, id, 24);
         key = ngx_http_cache_purge_catalog_copy(c, raw, 41);
         ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_TAG, key,
                                          ngx_http_cache_purge_empty, drop);
         raw[0] = 'H';
-        ngx_http_cache_purge_catalog_encode(raw + 1, row->fields[1], 8);
+        ngx_http_cache_purge_write_uint(raw + 1, row->fields[1], 8);
         key = ngx_http_cache_purge_catalog_copy(c, raw, 41);
         ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_TAG, key,
                                          ngx_http_cache_purge_empty, drop);
@@ -851,7 +776,7 @@ ngx_http_cache_purge_catalog_tags(ngx_http_cache_purge_catalog_t *c,
             return c->status;
         }
 
-        ngx_http_cache_purge_catalog_encode(raw + 1 + i * 4, id, 8);
+        ngx_http_cache_purge_write_uint(raw + 1 + i * 4, id, 8);
     }
 
     prefix.data = raw;
@@ -878,19 +803,20 @@ ngx_http_cache_purge_catalog_tags(ngx_http_cache_purge_catalog_t *c,
         }
 
         if (key.length != 25 || value.length != 8
-            || ngx_http_cache_purge_catalog_number(count, 8) == 0)
+            || ngx_http_cache_purge_read_uint(count, 8) == 0)
         {
             rc = NGX_HTTP_CACHE_ROCKSDB_CORRUPT;
             break;
         }
 
         ngx_http_cache_purge_catalog_begin(c, error);
-        id = ngx_http_cache_purge_catalog_number(raw + 17, 8);
+        id = ngx_http_cache_purge_read_uint(raw + 17, 8);
         tag = ngx_http_cache_purge_catalog_id(c, 'D', id);
         tag = ngx_http_cache_purge_catalog_read(
             c, cursor, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, tag);
 
-        if (c->status != 0 || tag.len < 2 || tag.len > 1025
+        if (c->status != 0 || tag.len < 2
+            || tag.len > NGX_HTTP_CACHE_PURGE_TAG_LENGTH + 1
             || tag.data[0] != 'T')
         {
             rc = c->status ? c->status : NGX_HTTP_CACHE_ROCKSDB_CORRUPT;
@@ -924,8 +850,8 @@ ngx_http_cache_purge_catalog_gc_row(ngx_http_cache_purge_catalog_t *c,
     }
 
     raw[0] = 'G';
-    ngx_http_cache_purge_catalog_encode(raw + 1, until, 8);
-    memcpy(raw + 9, id, 24);
+    ngx_http_cache_purge_write_uint(raw + 1, until, 8);
+    ngx_memcpy(raw + 9, id, 24);
     key = ngx_http_cache_purge_catalog_copy(c, raw, sizeof(raw));
     ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key,
                                      ngx_http_cache_purge_empty, remove);
@@ -953,7 +879,7 @@ ngx_http_cache_purge_catalog_drop(ngx_http_cache_purge_catalog_t *c,
 
 int
 ngx_http_cache_purge_catalog_open(ngx_http_cache_rocksdb_t *store,
-    ngx_http_cache_purge_catalog_t **catalog,
+    ngx_log_t *log, ngx_http_cache_purge_catalog_t **catalog,
     ngx_http_cache_rocksdb_error_t *error)
 {
     int                              rc;
@@ -961,21 +887,17 @@ ngx_http_cache_purge_catalog_open(ngx_http_cache_rocksdb_t *store,
     ngx_http_cache_purge_catalog_t  *c;
 
     *catalog = NULL;
-    c = calloc(1, sizeof(*c));
 
+    c = ngx_alloc(sizeof(*c), log);
     if (c == NULL) {
         return NGX_HTTP_CACHE_ROCKSDB_LIMIT;
     }
 
-    c->arena = malloc(NGX_HTTP_CACHE_PURGE_ARENA);
-
-    if (c->arena == NULL) {
-        free(c);
-
-        return NGX_HTTP_CACHE_ROCKSDB_LIMIT;
-    }
-
     c->store = store;
+    c->log = log;
+    c->free_scan = NULL;
+    c->next = 0;
+
     ngx_http_cache_purge_catalog_begin(c, error);
     key = ngx_http_cache_purge_catalog_copy(c, "M:index", 7);
     value = ngx_http_cache_purge_catalog_read(
@@ -1021,8 +943,8 @@ void
 ngx_http_cache_purge_catalog_close(ngx_http_cache_purge_catalog_t *catalog)
 {
     if (catalog != NULL) {
-        free(catalog->arena);
-        free(catalog);
+        ngx_free(catalog->free_scan);
+        ngx_free(catalog);
     }
 }
 
@@ -1032,6 +954,7 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
     const ngx_http_cache_purge_entry_t *entry,
     ngx_http_cache_rocksdb_error_t *error)
 {
+    u_char                       *root;
     size_t                        i, j;
     ngx_http_cache_purge_row_t    row, old;
     unsigned char                 id[24];
@@ -1063,12 +986,12 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
         }
     }
 
+    root = (u_char *) entry->root.data;
+
     if (entry->path.len == 0 || entry->path.len > NGX_HTTP_CACHE_PURGE_TEXT
         || entry->path.data == NULL || entry->path.data[0] == '/'
         || entry->path.data[entry->path.len - 1] == '/'
-        || memchr(entry->path.data, 0, entry->path.len) != NULL
-        || entry->root.data[0] != '/'
-        || memchr(entry->root.data, 0, entry->root.len) != NULL)
+        || root[0] != '/' || ngx_strlchr(root, root + entry->root.len, 0))
     {
         return ngx_http_cache_purge_catalog_error(
             c, NGX_HTTP_CACHE_ROCKSDB_INVALID, "invalid cache path");
@@ -1076,7 +999,10 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
 
     for (i = 0; i < entry->path.len; i = j + 1) {
         for (j = i; j < entry->path.len && entry->path.data[j] != '/'; j++) {
-            /* Find one relative path component. */
+            if (entry->path.data[j] == '\0') {
+                return ngx_http_cache_purge_catalog_error(
+                    c, NGX_HTTP_CACHE_ROCKSDB_INVALID, "invalid cache path");
+            }
         }
 
         if (j == i || (j - i == 1 && entry->path.data[i] == '.')
@@ -1089,7 +1015,8 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
     }
 
     for (i = 0; i < entry->tag_count; i++) {
-        if (entry->tags[i].len == 0 || entry->tags[i].len > 1024
+        if (entry->tags[i].len == 0
+            || entry->tags[i].len > NGX_HTTP_CACHE_PURGE_TAG_LENGTH
             || entry->tags[i].data == NULL)
         {
             return ngx_http_cache_purge_catalog_error(
@@ -1097,13 +1024,13 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
         }
     }
 
-    memset(&row, 0, sizeof(row));
+    ngx_memzero(&row, sizeof(row));
     key = ngx_http_cache_purge_catalog_copy(c, "M:next", 6);
     value = ngx_http_cache_purge_catalog_read(
         c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
     c->next =
         value.data == NULL ? 0 :
-        value.len == 8 ? ngx_http_cache_purge_catalog_number(value.data, 8) :
+        value.len == 8 ? ngx_http_cache_purge_read_uint(value.data, 8) :
                          0;
 
     if (value.data != NULL && value.len != 8) {
@@ -1128,8 +1055,8 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
 
     for (i = 0; i < entry->tag_count; i++) {
         for (j = 0; j < i; j++) {
-            if (ngx_http_cache_purge_catalog_equal(entry->tags[i],
-                                                   entry->tags[j]))
+            if (ngx_http_cache_purge_bytes_equal(entry->tags[i],
+                                                 entry->tags[j]))
             {
                 break;
             }
@@ -1144,8 +1071,8 @@ ngx_http_cache_purge_catalog_put(ngx_http_cache_purge_catalog_t *c,
     row.uniq = entry->uniq;
     row.created = entry->created;
     row.path = entry->path;
-    ngx_http_cache_purge_catalog_encode(id, row.fields[4], 8);
-    memcpy(id + 8, entry->hash, 16);
+    ngx_http_cache_purge_write_uint(id, row.fields[4], 8);
+    ngx_memcpy(id + 8, entry->hash, 16);
     key = ngx_http_cache_purge_catalog_file_key(c, id);
     value = ngx_http_cache_purge_catalog_read(
         c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
@@ -1169,16 +1096,23 @@ static int
 ngx_http_cache_purge_catalog_entry(ngx_http_cache_purge_catalog_t *c,
     ngx_http_cache_rocksdb_cursor_t *view, const unsigned char id[24],
     ngx_http_cache_purge_entry_t *entry, int file_only,
-    ngx_http_cache_purge_scan_t *scan)
+    ngx_http_cache_purge_scan_t *scan, ngx_http_cache_rocksdb_buffer_t *record)
 {
     size_t                        i, j;
     ngx_http_cache_purge_row_t    row;
     ngx_http_cache_purge_bytes_t  key, value, *fields[6];
 
-    memset(entry, 0, sizeof(*entry));
-    key = ngx_http_cache_purge_catalog_file_key(c, id);
-    value = ngx_http_cache_purge_catalog_read(
-        c, view, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
+    ngx_memzero(entry, sizeof(*entry));
+    if (record != NULL) {
+        /* Dictionary lookups reuse the cursor's scratch buffer. */
+        value = ngx_http_cache_purge_catalog_copy(c, record->data,
+                                                  record->length);
+
+    } else {
+        key = ngx_http_cache_purge_catalog_file_key(c, id);
+        value = ngx_http_cache_purge_catalog_read(
+            c, view, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
+    }
 
     if (c->status != 0) {
         return c->status;
@@ -1206,7 +1140,7 @@ ngx_http_cache_purge_catalog_entry(ngx_http_cache_purge_catalog_t *c,
         }
     }
 
-    if (ngx_http_cache_purge_catalog_number(id, 8) != row.fields[4]) {
+    if (ngx_http_cache_purge_read_uint(id, 8) != row.fields[4]) {
         return ngx_http_cache_purge_catalog_error(
             c, NGX_HTTP_CACHE_ROCKSDB_CORRUPT, "cache root identity mismatch");
     }
@@ -1238,7 +1172,7 @@ ngx_http_cache_purge_catalog_entry(ngx_http_cache_purge_catalog_t *c,
 
         if (i < 2) {
             if (value.len < 8
-                || ngx_http_cache_purge_catalog_number(value.data, 8)
+                || ngx_http_cache_purge_read_uint(value.data, 8)
                    != row.fields[2])
             {
                 return ngx_http_cache_purge_catalog_error(
@@ -1257,8 +1191,8 @@ ngx_http_cache_purge_catalog_entry(ngx_http_cache_purge_catalog_t *c,
         }
     }
 
-    memcpy(entry->id, id, 24);
-    memcpy(entry->hash, id + 8, 16);
+    ngx_memcpy(entry->id, id, 24);
+    ngx_memcpy(entry->hash, id + 8, 16);
     entry->uniq = row.uniq;
     entry->created = row.created;
     entry->retain_until = row.retain_until;
@@ -1276,7 +1210,8 @@ ngx_http_cache_purge_catalog_get(ngx_http_cache_purge_catalog_t *c,
 {
     ngx_http_cache_purge_catalog_begin(c, error);
 
-    return ngx_http_cache_purge_catalog_entry(c, NULL, id, entry, 0, NULL);
+    return ngx_http_cache_purge_catalog_entry(c, NULL, id, entry, 0, NULL,
+                                              NULL);
 }
 
 
@@ -1315,13 +1250,13 @@ ngx_http_cache_purge_catalog_walk(ngx_http_cache_purge_catalog_t *c,
     }
 
     raw[0] = 'F';
-    ngx_http_cache_purge_catalog_encode(raw + 1, id, 8);
+    ngx_http_cache_purge_write_uint(raw + 1, id, 8);
     prefix.data = raw;
     prefix.len = 9;
     resume = ngx_http_cache_purge_empty;
 
-    if (memcmp(after, raw + 1, 8) == 0) {
-        memcpy(raw + 9, after + 8, 16);
+    if (ngx_memcmp(after, raw + 1, 8) == 0) {
+        ngx_memcpy(raw + 9, after + 8, 16);
         resume.data = raw;
         resume.len = sizeof(raw);
     }
@@ -1354,7 +1289,7 @@ ngx_http_cache_purge_catalog_walk(ngx_http_cache_purge_catalog_t *c,
 
         ngx_http_cache_purge_catalog_begin(c, error);
         rc = ngx_http_cache_purge_catalog_entry(c, cursor, raw + 1, &entry, 1,
-                                                NULL);
+                                                NULL, &value);
 
         if (rc == 0) {
             rc = check(data, &entry, error);
@@ -1364,7 +1299,7 @@ ngx_http_cache_purge_catalog_walk(ngx_http_cache_purge_catalog_t *c,
             break;
         }
 
-        memcpy(after, entry.id, 24);
+        ngx_memcpy(after, entry.id, 24);
     }
 
     ngx_http_cache_rocksdb_cursor_close(&cursor, NULL);
@@ -1373,18 +1308,16 @@ ngx_http_cache_purge_catalog_walk(ngx_http_cache_purge_catalog_t *c,
 }
 
 
-int
-ngx_http_cache_purge_catalog_remove(ngx_http_cache_purge_catalog_t *c,
+static int
+ngx_http_cache_purge_catalog_load(ngx_http_cache_purge_catalog_t *c,
     const unsigned char id[24], uint64_t expected,
-    ngx_http_cache_rocksdb_error_t *error)
+    ngx_http_cache_purge_bytes_t *key, ngx_http_cache_purge_row_t *row)
 {
-    ngx_http_cache_purge_row_t    row;
-    ngx_http_cache_purge_bytes_t  key, value;
+    ngx_http_cache_purge_bytes_t  value;
 
-    ngx_http_cache_purge_catalog_begin(c, error);
-    key = ngx_http_cache_purge_catalog_file_key(c, id);
+    *key = ngx_http_cache_purge_catalog_file_key(c, id);
     value = ngx_http_cache_purge_catalog_read(
-        c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
+        c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, *key);
 
     if (c->status != 0) {
         return c->status;
@@ -1394,15 +1327,24 @@ ngx_http_cache_purge_catalog_remove(ngx_http_cache_purge_catalog_t *c,
         return NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND;
     }
 
-    if (ngx_http_cache_purge_catalog_decode(c, value, &row) != 0) {
+    if (ngx_http_cache_purge_catalog_decode(c, value, row) != 0) {
         return c->status;
     }
 
-    if (expected != 0 && expected != row.uniq) {
+    if (expected != 0 && expected != row->uniq) {
         return NGX_HTTP_CACHE_ROCKSDB_CONFLICT;
     }
 
-    ngx_http_cache_purge_catalog_drop(c, &row, id);
+    return 0;
+}
+
+
+static int
+ngx_http_cache_purge_catalog_delete(ngx_http_cache_purge_catalog_t *c,
+    const unsigned char id[24], ngx_http_cache_purge_bytes_t key,
+    ngx_http_cache_purge_row_t *row)
+{
+    ngx_http_cache_purge_catalog_drop(c, row, id);
     ngx_http_cache_purge_catalog_set(c, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key,
                                      ngx_http_cache_purge_empty, 1);
 
@@ -1411,10 +1353,30 @@ ngx_http_cache_purge_catalog_remove(ngx_http_cache_purge_catalog_t *c,
 
 
 int
+ngx_http_cache_purge_catalog_remove(ngx_http_cache_purge_catalog_t *c,
+    const unsigned char id[24], uint64_t expected,
+    ngx_http_cache_rocksdb_error_t *error)
+{
+    int                           rc;
+    ngx_http_cache_purge_row_t    row;
+    ngx_http_cache_purge_bytes_t  key;
+
+    ngx_http_cache_purge_catalog_begin(c, error);
+    rc = ngx_http_cache_purge_catalog_load(c, id, expected, &key, &row);
+    if (rc != 0) {
+        return rc;
+    }
+
+    return ngx_http_cache_purge_catalog_delete(c, id, key, &row);
+}
+
+
+int
 ngx_http_cache_purge_catalog_retain(ngx_http_cache_purge_catalog_t *c,
     const unsigned char id[24], uint64_t expected, uint64_t until,
     ngx_http_cache_rocksdb_error_t *error)
 {
+    int                           rc;
     ngx_http_cache_purge_row_t    row;
     ngx_http_cache_purge_bytes_t  key, value;
 
@@ -1424,24 +1386,9 @@ ngx_http_cache_purge_catalog_retain(ngx_http_cache_purge_catalog_t *c,
         return NGX_HTTP_CACHE_ROCKSDB_INVALID;
     }
 
-    key = ngx_http_cache_purge_catalog_file_key(c, id);
-    value = ngx_http_cache_purge_catalog_read(
-        c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, key);
-
-    if (c->status != 0) {
-        return c->status;
-    }
-
-    if (value.data == NULL) {
-        return NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND;
-    }
-
-    if (ngx_http_cache_purge_catalog_decode(c, value, &row) != 0) {
-        return c->status;
-    }
-
-    if (expected != 0 && expected != row.uniq) {
-        return NGX_HTTP_CACHE_ROCKSDB_CONFLICT;
+    rc = ngx_http_cache_purge_catalog_load(c, id, expected, &key, &row);
+    if (rc != 0) {
+        return rc;
     }
 
     ngx_http_cache_purge_catalog_gc_row(c, row.retain_until, id, 1);
@@ -1463,7 +1410,7 @@ ngx_http_cache_purge_catalog_collect(ngx_http_cache_purge_catalog_t *c,
     int                               rc;
     size_t                            i;
     ngx_http_cache_purge_row_t        row;
-    ngx_http_cache_purge_bytes_t      prefix, stored, selected;
+    ngx_http_cache_purge_bytes_t      prefix, selected;
     ngx_http_cache_rocksdb_buffer_t   key, value;
     ngx_http_cache_rocksdb_cursor_t  *cursor;
     unsigned char                     raw[33];
@@ -1482,7 +1429,7 @@ ngx_http_cache_purge_catalog_collect(ngx_http_cache_purge_catalog_t *c,
 
     key.data = raw;
     key.capacity = sizeof(raw);
-    memset(&value, 0, sizeof(value));
+    ngx_memzero(&value, sizeof(value));
 
     for (i = 0; i < limit; i++) {
         rc = ngx_http_cache_rocksdb_cursor_next(cursor, &key, &value, error);
@@ -1501,21 +1448,19 @@ ngx_http_cache_purge_catalog_collect(ngx_http_cache_purge_catalog_t *c,
             break;
         }
 
-        if (ngx_http_cache_purge_catalog_number(raw + 1, 8) > now) {
+        if (ngx_http_cache_purge_read_uint(raw + 1, 8) > now) {
             break;
         }
 
         ngx_http_cache_purge_catalog_begin(c, error);
-        selected = ngx_http_cache_purge_catalog_file_key(c, raw + 9);
-        stored = ngx_http_cache_purge_catalog_read(
-            c, NULL, NGX_HTTP_CACHE_ROCKSDB_DEFAULT, selected);
+        rc = ngx_http_cache_purge_catalog_load(c, raw + 9, 0, &selected, &row);
+        if (rc != 0 && rc != NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND) {
+            break;
+        }
 
-        if (stored.data != NULL
-            && ngx_http_cache_purge_catalog_decode(c, stored, &row) == 0
-            && row.retain_until != 0 && row.retain_until <= now)
-        {
-            rc = ngx_http_cache_purge_catalog_remove(c, raw + 9, row.uniq,
-                                                     error);
+        if (rc == 0 && row.retain_until != 0 && row.retain_until <= now) {
+            rc = ngx_http_cache_purge_catalog_delete(c, raw + 9, selected,
+                                                     &row);
 
             if (rc == 0) {
                 (*removed)++;
@@ -1549,13 +1494,13 @@ ngx_http_cache_purge_scan_inner(ngx_http_cache_purge_scan_t *scan,
     unsigned char                 raw[9];
 
     raw[0] = 'A';
-    ngx_http_cache_purge_catalog_encode(raw + 1, url, 8);
+    ngx_http_cache_purge_write_uint(raw + 1, url, 8);
     prefix.data = raw;
     prefix.len = sizeof(raw);
 
     if (after.len != 0
         && (after.len < sizeof(raw)
-            || memcmp(after.data, raw, sizeof(raw)) != 0))
+            || ngx_memcmp(after.data, raw, sizeof(raw)) != 0))
     {
         after = ngx_http_cache_purge_empty;
     }
@@ -1592,9 +1537,8 @@ ngx_http_cache_purge_scan_tag(ngx_http_cache_purge_scan_t *scan,
     }
 
     raw[0] = scan->tag_kind;
-    ngx_http_cache_purge_catalog_encode(raw + 1, scan->tag_scope, 8);
-    ngx_http_cache_purge_catalog_encode(raw + 9, scan->tags[scan->tag_index],
-                                        8);
+    ngx_http_cache_purge_write_uint(raw + 1, scan->tag_scope, 8);
+    ngx_http_cache_purge_write_uint(raw + 9, scan->tags[scan->tag_index], 8);
     prefix.data = raw;
     prefix.len = sizeof(raw);
 
@@ -1645,7 +1589,7 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
             return NGX_HTTP_CACHE_ROCKSDB_INVALID;
         }
 
-        length = (size_t) ngx_http_cache_purge_catalog_number(after.data, 2);
+        length = (size_t) ngx_http_cache_purge_read_uint(after.data, 2);
 
         if (length > NGX_HTTP_CACHE_PURGE_TEXT + 10 || after.data[2] > 49
             || after.len != length + after.data[2] + 3)
@@ -1659,12 +1603,20 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
         inner.len = after.data[2];
     }
 
-    scan = calloc(1, sizeof(*scan));
+    scan = c->free_scan;
 
-    if (scan == NULL) {
-        return NGX_HTTP_CACHE_ROCKSDB_LIMIT;
+    if (scan) {
+        c->free_scan = NULL;
+
+    } else {
+        scan = ngx_alloc(sizeof(*scan), c->log);
+        if (scan == NULL) {
+            return NGX_HTTP_CACHE_ROCKSDB_LIMIT;
+        }
     }
 
+    /* The key and bookmark buffers are overwritten before use. */
+    ngx_memzero(scan, offsetof(ngx_http_cache_purge_scan_t, outer_key));
     scan->catalog = c;
     scan->retained = retained;
     scan->now = now;
@@ -1697,13 +1649,13 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
         }
 
         if (outer.len != 0) {
-            memcpy(scan->outer_key, outer.data, outer.len);
+            ngx_memcpy(scan->outer_key, outer.data, outer.len);
             scan->outer_length = outer.len;
             value = ngx_http_cache_purge_catalog_read(
                 c, scan->outer, NGX_HTTP_CACHE_ROCKSDB_URL, outer);
 
             if (value.len == 16) {
-                first = ngx_http_cache_purge_catalog_number(value.data, 8);
+                first = ngx_http_cache_purge_read_uint(value.data, 8);
                 rc =
                     ngx_http_cache_purge_scan_inner(scan, first, inner, error);
             } else if (value.data != NULL) {
@@ -1718,7 +1670,7 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
         scan->cf = NGX_HTTP_CACHE_ROCKSDB_TAG;
         scan->tag_kind = selector->host_scope ? 'H' : 'N';
         rc = ngx_http_cache_purge_select_tags(selector->value, tags,
-                                              &scan->tag_count);
+                                              &scan->tag_count, 1);
 
         if (rc != 0 || outer.len > 1
             || (outer.len && outer.data[0] >= scan->tag_count))
@@ -1756,20 +1708,18 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
         goto failed;
     }
 
-    first = second = 0;
+    second = 0;
     length = 9;
     value =
         ngx_http_cache_purge_catalog_scope(c, namespace_id, selector->value);
 
     if (selector->type == NGX_HTTP_CACHE_PURGE_SELECT_HOST) {
         raw[0] = 'H';
-        first =
-            ngx_http_cache_purge_catalog_reference(c, 'H', value, 0);
+        first = ngx_http_cache_purge_catalog_reference(c, 'H', value, 0);
 
     } else {
         raw[0] = 'A';
-        first =
-            ngx_http_cache_purge_catalog_reference(c, 'U', value, 0);
+        first = ngx_http_cache_purge_catalog_reference(c, 'U', value, 0);
 
         if (selector->type == NGX_HTTP_CACHE_PURGE_SELECT_KEY) {
             second = ngx_http_cache_purge_catalog_reference(c, 'M',
@@ -1786,10 +1736,10 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
         goto ready;
     }
 
-    ngx_http_cache_purge_catalog_encode(raw + 1, first, 8);
+    ngx_http_cache_purge_write_uint(raw + 1, first, 8);
 
     if (length >= 17) {
-        ngx_http_cache_purge_catalog_encode(raw + 9, second, 8);
+        ngx_http_cache_purge_write_uint(raw + 9, second, 8);
     }
 
     prefix.data = raw;
@@ -1830,7 +1780,7 @@ ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *scan,
 
     c = scan->catalog;
     ngx_http_cache_purge_catalog_begin(c, error);
-    memset(entry, 0, sizeof(*entry));
+    ngx_memzero(entry, sizeof(*entry));
 
     for (visited = 0; visited < 64; visited++) {
         if (scan->inner == NULL && scan->tag_count != 0) {
@@ -1864,7 +1814,7 @@ ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *scan,
 
             scan->outer_length = key.length;
             scan->inner_length = 0;
-            url = ngx_http_cache_purge_catalog_number(number, 8);
+            url = ngx_http_cache_purge_read_uint(number, 8);
             rc = ngx_http_cache_purge_scan_inner(
                 scan, url, ngx_http_cache_purge_empty, error);
 
@@ -1875,7 +1825,7 @@ ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *scan,
 
         key.data = scan->inner_key;
         key.capacity = sizeof(scan->inner_key);
-        memset(&value, 0, sizeof(value));
+        ngx_memzero(&value, sizeof(value));
         rc = ngx_http_cache_rocksdb_cursor_next(scan->inner, &key, &value,
                                                 error);
 
@@ -1909,7 +1859,8 @@ ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *scan,
         scan->inner_length = key.length;
         ngx_http_cache_purge_catalog_begin(c, error);
         rc = ngx_http_cache_purge_catalog_entry(
-            c, scan->inner, scan->inner_key + key.length - 24, entry, 1, scan);
+            c, scan->inner, scan->inner_key + key.length - 24, entry, 1, scan,
+            NULL);
 
         if (rc == NGX_HTTP_CACHE_ROCKSDB_DONE) {
             continue;
@@ -1938,12 +1889,10 @@ ngx_http_cache_purge_scan_bookmark(ngx_http_cache_purge_scan_t *scan)
     unsigned char                *p;
     ngx_http_cache_purge_bytes_t  value;
 
-    p = ngx_http_cache_purge_catalog_encode(scan->token, scan->outer_length,
-                                            2);
+    p = ngx_http_cache_purge_write_uint(scan->token, scan->outer_length, 2);
     *p++ = (unsigned char) scan->inner_length;
-    memcpy(p, scan->outer_key, scan->outer_length);
-    p += scan->outer_length;
-    memcpy(p, scan->inner_key, scan->inner_length);
+    p = ngx_cpymem(p, scan->outer_key, scan->outer_length);
+    ngx_memcpy(p, scan->inner_key, scan->inner_length);
     value.data = scan->token;
     value.len = 3 + scan->outer_length + scan->inner_length;
 
@@ -1957,6 +1906,12 @@ ngx_http_cache_purge_scan_close(ngx_http_cache_purge_scan_t *scan)
     if (scan != NULL) {
         ngx_http_cache_rocksdb_cursor_close(&scan->inner, NULL);
         ngx_http_cache_rocksdb_cursor_close(&scan->outer, NULL);
-        free(scan);
+
+        if (scan->catalog->free_scan == NULL) {
+            scan->catalog->free_scan = scan;
+
+        } else {
+            ngx_free(scan);
+        }
     }
 }

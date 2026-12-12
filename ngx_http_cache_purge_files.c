@@ -10,6 +10,11 @@
 #include "ngx_http_cache_purge.h"
 
 
+#ifndef NGX_EIO
+#define NGX_EIO  EIO
+#endif
+
+
 /* The caller holds the native cache-zone mutex. */
 static ngx_http_file_cache_node_t *ngx_http_cache_purge_native_lookup(
     ngx_http_file_cache_t *cache, const u_char *key);
@@ -140,25 +145,31 @@ ngx_http_cache_purge_native_node(ngx_http_file_cache_t *cache,
 
 /* These operations run in the background executor, never on a cache HIT. */
 ngx_int_t
-ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
-    ngx_file_uniq_t expected, ngx_http_cache_purge_native_file_t *result)
+ngx_http_cache_purge_native_file(u_char *name, ngx_uint_t invalidate,
+    ngx_file_uniq_t expected, ngx_http_cache_purge_native_file_t *result,
+    ngx_log_t *log)
 {
     size_t                        size;
     time_t                        expired;
     u_char                       *p;
     ssize_t                       n;
-    ngx_fd_t                      fd;
+    ngx_file_t                    file;
     ngx_err_t                     err;
-    ngx_int_t                     rc;
+    ngx_int_t                     rc, mode;
     ngx_file_info_t               info;
     ngx_http_file_cache_header_t  header;
 
     ngx_memzero(result, sizeof(*result));
+    ngx_memzero(&file, sizeof(ngx_file_t));
+    file.name.data = name;
+    file.name.len = ngx_strlen(name);
+    file.log = log;
 
-    fd = open(name, (invalidate ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW
-                    | O_NONBLOCK);
+    mode = invalidate ? NGX_FILE_RDWR : NGX_FILE_RDONLY;
+    file.fd = ngx_open_file(name, mode|NGX_FILE_NONBLOCK|NGX_FILE_NOFOLLOW
+                                  |O_CLOEXEC, NGX_FILE_OPEN, 0);
 
-    if (fd == NGX_INVALID_FILE) {
+    if (file.fd == NGX_INVALID_FILE) {
         result->error = ngx_errno;
 
         return result->error == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
@@ -167,7 +178,7 @@ ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
     rc = NGX_ERROR;
     err = 0;
 
-    if (ngx_fd_info(fd, &info) == NGX_FILE_ERROR) {
+    if (ngx_fd_info(file.fd, &info) == NGX_FILE_ERROR) {
         err = ngx_errno;
         goto done;
     }
@@ -189,6 +200,7 @@ ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
         if (ngx_delete_file(name) == NGX_FILE_ERROR) {
             err = ngx_errno;
             rc = err == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+
         } else {
             rc = NGX_OK;
         }
@@ -200,7 +212,8 @@ ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
     size = 0;
 
     while (size != sizeof(header)) {
-        n = pread(fd, p + size, sizeof(header) - size, (off_t) size);
+        n = ngx_read_file(&file, p + size, sizeof(header) - size,
+                          (off_t) size);
 
         if (n > 0) {
             size += n;
@@ -225,24 +238,10 @@ ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
     }
 
     expired = 0;
-    p = (u_char *) &expired;
-    size = 0;
-
-    while (size != sizeof(expired)) {
-        n = pwrite(fd, p + size, sizeof(expired) - size,
-                   (off_t) offsetof(ngx_http_file_cache_header_t, valid_sec)
-                   + size);
-
-        if (n > 0) {
-            size += n;
-            continue;
-        }
-
-        if (n < 0 && ngx_errno == NGX_EINTR) {
-            continue;
-        }
-
-        err = n < 0 ? ngx_errno : EIO;
+    n = ngx_write_file(&file, (u_char *) &expired, sizeof(expired),
+                       offsetof(ngx_http_file_cache_header_t, valid_sec));
+    if (n != sizeof(expired)) {
+        err = n == NGX_ERROR ? ngx_errno : NGX_EIO;
         goto done;
     }
 
@@ -250,7 +249,7 @@ ngx_http_cache_purge_native_file(const char *name, ngx_uint_t invalidate,
 
 done:
 
-    if (ngx_close_file(fd) == NGX_FILE_ERROR && err == 0 && rc == NGX_OK) {
+    if (ngx_close_file(file.fd) == NGX_FILE_ERROR && err == 0 && rc == NGX_OK) {
         err = ngx_errno;
         rc = NGX_ERROR;
     }

@@ -15,6 +15,7 @@ ngx_http_cache_purge_test_main(int argc, char **argv)
 {
     int                                 fd;
     ngx_int_t                           rc;
+    ngx_log_t                           log;
     struct stat                         info;
     ngx_http_file_cache_header_t        header;
     ngx_http_cache_purge_native_file_t  result;
@@ -67,9 +68,10 @@ ngx_http_cache_purge_test_main(int argc, char **argv)
         return 2;
     }
 
-    rc = ngx_http_cache_purge_native_file(
-        argv[2], atoi(argv[3]), (ngx_file_uniq_t) strtoull(argv[4], NULL, 10),
-        &result);
+    ngx_memzero(&log, sizeof(log));
+    rc = ngx_http_cache_purge_native_file((u_char *) argv[2], atoi(argv[3]),
+                         (ngx_file_uniq_t) strtoull(argv[4], NULL, 10),
+                         &result, &log);
 
     printf("{\"rc\":%ld,\"error\":%d,\"inode\":%llu,\"size\":%lld}\n",
            (long) rc, result.error, (unsigned long long) result.uniq,

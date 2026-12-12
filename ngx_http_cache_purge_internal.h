@@ -7,18 +7,18 @@
 #ifndef _NGX_HTTP_CACHE_PURGE_INTERNAL_H_INCLUDED_
 #define _NGX_HTTP_CACHE_PURGE_INTERNAL_H_INCLUDED_
 
+#include <ngx_config.h>
+#include <ngx_core.h>
 #include "rocksdb/ngx_http_cache_rocksdb.h"
 
+
+#define NGX_HTTP_CACHE_PURGE_TEXT          32768
 #define NGX_HTTP_CACHE_PURGE_TAG_MAX       128
 #define NGX_HTTP_CACHE_PURGE_TAG_SELECT    32
 #define NGX_HTTP_CACHE_PURGE_TAG_LENGTH    1024
 #define NGX_HTTP_CACHE_PURGE_TAG_LIST_MAX                                     \
     (NGX_HTTP_CACHE_PURGE_TAG_SELECT * (NGX_HTTP_CACHE_PURGE_TAG_LENGTH + 1)  \
         - 1)
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Compact external index; no cache-file metadata or publication states. */
 typedef struct ngx_http_cache_purge_catalog_s  ngx_http_cache_purge_catalog_t;
@@ -46,8 +46,8 @@ typedef struct {
     ngx_http_cache_rocksdb_bytes_t  root;
     ngx_http_cache_rocksdb_bytes_t  zone;
     ngx_http_cache_rocksdb_bytes_t  path;
-    ngx_http_cache_rocksdb_bytes_t  tags[NGX_HTTP_CACHE_PURGE_TAG_MAX];
     size_t                          tag_count;
+    ngx_http_cache_rocksdb_bytes_t  tags[NGX_HTTP_CACHE_PURGE_TAG_MAX];
 } ngx_http_cache_purge_entry_t;
 
 
@@ -61,11 +61,100 @@ typedef struct {
 } ngx_http_cache_purge_select_t;
 
 
-int ngx_http_cache_purge_select_tags(ngx_http_cache_rocksdb_bytes_t value,
-    ngx_http_cache_rocksdb_bytes_t *tags, size_t *count);
+/* Persistent index and job records store integers in network byte order. */
+static ngx_inline uint64_t
+ngx_http_cache_purge_read_uint(const u_char *p, size_t length)
+{
+    uint64_t  value;
+
+    value = 0;
+
+    while (length--) {
+        value = (value << 8) | *p++;
+    }
+
+    return value;
+}
+
+
+static ngx_inline u_char *
+ngx_http_cache_purge_write_uint(u_char *p, uint64_t value, size_t length)
+{
+    while (length) {
+        *p++ = (u_char) (value >> (--length * 8));
+    }
+
+    return p;
+}
+
+
+static ngx_inline int
+ngx_http_cache_purge_bytes_equal(ngx_http_cache_rocksdb_bytes_t a,
+    ngx_http_cache_rocksdb_bytes_t b)
+{
+    if (a.len != b.len || a.len == 0) {
+        return a.len == b.len;
+    }
+
+    return ngx_memcmp(a.data, b.data, a.len) == 0;
+}
+
+
+static ngx_inline int
+ngx_http_cache_purge_select_equal(const ngx_http_cache_purge_select_t *a,
+    const ngx_http_cache_purge_select_t *b)
+{
+    return a->type == b->type && a->host_scope == b->host_scope
+           && ngx_http_cache_purge_bytes_equal(a->value, b->value)
+           && ngx_http_cache_purge_bytes_equal(a->namespace_value,
+                                               b->namespace_value)
+           && ngx_http_cache_purge_bytes_equal(a->misc, b->misc)
+           && ngx_http_cache_purge_bytes_equal(a->host, b->host);
+}
+
+
+static ngx_inline int
+ngx_http_cache_purge_select_tags(ngx_http_cache_rocksdb_bytes_t value,
+    ngx_http_cache_rocksdb_bytes_t *tags, size_t *count, int text)
+{
+    size_t  i, start;
+
+    *count = 0;
+
+    if (value.len == 0 || value.data == NULL
+        || value.len > NGX_HTTP_CACHE_PURGE_TAG_LIST_MAX)
+    {
+        return NGX_HTTP_CACHE_ROCKSDB_INVALID;
+    }
+
+    for (start = 0, i = 0; i <= value.len; i++) {
+        if (i != value.len && value.data[i] != ',') {
+            if (text && (value.data[i] == 0 || value.data[i] == '\r'
+                         || value.data[i] == '\n'))
+            {
+                return NGX_HTTP_CACHE_ROCKSDB_INVALID;
+            }
+
+            continue;
+        }
+
+        if (i == start || i - start > NGX_HTTP_CACHE_PURGE_TAG_LENGTH
+            || *count == NGX_HTTP_CACHE_PURGE_TAG_SELECT)
+        {
+            return NGX_HTTP_CACHE_ROCKSDB_INVALID;
+        }
+
+        tags[*count].data = value.data + start;
+        tags[(*count)++].len = i - start;
+        start = i + 1;
+    }
+
+    return 0;
+}
+
 
 int ngx_http_cache_purge_catalog_open(ngx_http_cache_rocksdb_t *store,
-    ngx_http_cache_purge_catalog_t **catalog,
+    ngx_log_t *log, ngx_http_cache_purge_catalog_t **catalog,
     ngx_http_cache_rocksdb_error_t *error);
 void ngx_http_cache_purge_catalog_close(
     ngx_http_cache_purge_catalog_t *catalog);
@@ -150,7 +239,7 @@ typedef int (*ngx_http_cache_purge_apply_pt)(void *data,
     ngx_http_cache_rocksdb_error_t *error);
 
 int ngx_http_cache_purge_jobs_open(ngx_http_cache_rocksdb_t *store,
-    ngx_http_cache_purge_catalog_t *catalog,
+    ngx_http_cache_purge_catalog_t *catalog, ngx_log_t *log,
     ngx_http_cache_purge_jobs_t **jobs, ngx_http_cache_rocksdb_error_t *error);
 void ngx_http_cache_purge_jobs_close(ngx_http_cache_purge_jobs_t *jobs);
 
@@ -161,7 +250,7 @@ void ngx_http_cache_purge_jobs_close(ngx_http_cache_purge_jobs_t *jobs);
  * before returning 202 or starting background file processing.
  */
 int ngx_http_cache_purge_job_submit(ngx_http_cache_purge_jobs_t *jobs,
-    const ngx_http_cache_purge_job_t *job, int *duplicate,
+    const ngx_http_cache_purge_job_t *job, ngx_http_cache_purge_job_t *accepted,
     ngx_http_cache_rocksdb_error_t *error);
 int ngx_http_cache_purge_job_get(ngx_http_cache_purge_jobs_t *jobs,
     const unsigned char id[16], ngx_http_cache_purge_job_t *job,
@@ -173,9 +262,5 @@ int ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
     const unsigned char id[16], uint64_t now, size_t limit,
     ngx_http_cache_purge_apply_pt apply, void *data,
     ngx_http_cache_purge_job_t *job, ngx_http_cache_rocksdb_error_t *error);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* _NGX_HTTP_CACHE_PURGE_INTERNAL_H_INCLUDED_ */

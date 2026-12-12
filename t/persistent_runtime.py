@@ -109,6 +109,15 @@ def main():
                 public_args += ['--state']
             public = suite('public', 'native_cache_runtime.py', public_args)
             nginx = Path(public['root']) / 'nginx'
+            run('index-build', ['make', '-C', repo / 't', 'index-tests',
+                'NGINX_SOURCE=' + str(nginx), 'BUILD_DIR=' + str(build),
+                'SANITIZE=' + str(int(args.sanitize))])
+            tests = ('catalog', 'jobs')
+            index = ET.Element('testsuite', name='index', tests=str(len(tests)), failures='0')
+            for test in tests:
+                run(test, [build / f'cache_purge_{test}_test'])
+                ET.SubElement(index, 'testcase', classname='index', name=test + '_runtime')
+            ET.ElementTree(index).write(reports / 'index.xml', encoding='utf-8', xml_declaration=True)
             key_args = ['--binary', nginx / 'objs/nginx']
             if args.expr:
                 key_args += ['--expr']

@@ -54,7 +54,7 @@ A `202 Accepted` response confirms that the task is durable and its shared rule 
 
 ## Installation
 
-Build the modules from source against the nginx or OpenResty sources and dependencies used by your server. The build requires Linux, nginx HTTP cache support, CMake, a C++17 compiler, and the RocksDB development package. Build the backend libraries first:
+Build the modules from source against the nginx or OpenResty sources and dependencies used by your server. The build requires Linux, nginx HTTP cache support, CMake, a C++17 compiler, and the RocksDB development package. Build the RocksDB library first:
 
 ```sh
 module=/path/to/ngx_cache_purge
@@ -63,7 +63,7 @@ cmake --build "$module/build"
 export CACHE_PURGE_ROCKSDB_LIB_DIR="$module/build"
 ```
 
-Build nginx with `--add-module=/path/to/ngx_cache_purge`. Dynamic modules are not supported. The root `config` builds the key, RocksDB, and purge modules together. Build the modules and backend libraries from the same source revision.
+Build nginx with `--add-module=/path/to/ngx_cache_purge`. Dynamic modules are not supported. The root `config` builds the key, RocksDB, and purge modules together. Build the modules and the RocksDB library from the same source revision.
 
 The addon links with `-lrocksdb -lstdc++ -lm -pthread` by default. Set `CACHE_PURGE_ROCKSDB_LIBS` when a different link configuration is needed, such as static RocksDB with its compression dependencies.
 
@@ -526,7 +526,7 @@ NGINX_VARIANT=nginx-ext docker compose -f t/docker-compose.test.yml run --build 
 
 Use a fresh report directory for each run; the runner rejects existing results.
 
-Build and run the standalone storage, catalog, and task tests:
+Build and run the standalone RocksDB tests:
 
 ```sh
 cmake -S . -B build -DCACHE_PURGE_STORE_TESTS=ON
@@ -544,11 +544,11 @@ python3 t/native_cache_runtime.py \
     --output /tmp/native-cache.json
 ```
 
-Use `--extension 1` when building with `NGX_EXT`. The tests check strict Invalidate support against the generated build configuration. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and backend libraries built with `CACHE_PURGE_STORE_SANITIZE=ON`.
+Use `--extension 1` when building with `NGX_EXT`. The tests check strict Invalidate support against the generated build configuration. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and the RocksDB library built with `CACHE_PURGE_STORE_SANITIZE=ON`.
 
 With shared memory persistence enabled, `--state` also verifies saved native cache zones, the first request after restart, and retained propagation rules. The combined runner `t/persistent_runtime.py` accepts the same option with `--extension 1`.
 
-`t/persistent_runtime.py` also checks key variables and the independence of origin revalidation policy and strict Invalidate. To run the key suite against an existing combined binary, use `python3 t/key_runtime.py --binary /path/to/nginx --output /tmp/key.json`; add `--expr` when enabled.
+`t/persistent_runtime.py` tests the index and background jobs against the configured nginx core. It also checks key variables and the independence of origin revalidation policy and strict Invalidate. To run the key suite against an existing combined binary, use `python3 t/key_runtime.py --binary /path/to/nginx --output /tmp/key.json`; add `--expr` when enabled.
 
 `t/native_propagation_runtime.py` checks two cache tiers, propagation headers, retained TAG relationships, and the outgoing timeout using an already built nginx binary. `t/native_cache_benchmark.py` compares foreground latency, throughput, and process memory with and without indexing and background purges. Run either with `--help` for its options; benchmark results depend on workload and resource limits.
 

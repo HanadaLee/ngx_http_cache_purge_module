@@ -30,7 +30,7 @@ parser.add_argument('--extension', type=int, choices=(0, 1), required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--reuse-build', type=Path)
 parser.add_argument('--backend', type=Path,
-                    help='Enable the embedded backend using these CMake archives')
+                    help='Directory containing the RocksDB backend archive')
 parser.add_argument('--sanitize', action='store_true')
 parser.add_argument('--public-module', action='store_true')
 parser.add_argument('--no-thread-pool', action='store_true')
@@ -81,7 +81,8 @@ inputs = ('ngx_http_cache_purge_files.c', 'ngx_http_cache_purge.h',
           'ngx_http_cache_purge_internal.h', 'rocksdb/ngx_http_cache_rocksdb.h',
           't/ngx_http_cache_purge_native_probe.c')
 if args.backend:
-    inputs += ('ngx_http_cache_purge_runtime.c',)
+    inputs += ('ngx_http_cache_purge_runtime.c', 'ngx_http_cache_purge_owner.c',
+               'ngx_http_cache_purge_index.c', 'ngx_http_cache_purge_jobs.c')
 if args.public_module:
     inputs += ('ngx_http_cache_purge_module.c', 'ngx_http_cache_purge_request.c',
                'rocksdb/ngx_http_cache_rocksdb_module.c',
@@ -96,9 +97,11 @@ for name in inputs:
 backend_sources = ''
 backend_libraries = ''
 if args.backend:
-    backend_sources = ' $ngx_addon_dir/ngx_http_cache_purge_runtime.c'
+    backend_sources = (' $ngx_addon_dir/ngx_http_cache_purge_runtime.c'
+                       ' $ngx_addon_dir/ngx_http_cache_purge_owner.c'
+                       ' $ngx_addon_dir/ngx_http_cache_purge_index.c'
+                       ' $ngx_addon_dir/ngx_http_cache_purge_jobs.c')
     backend_libraries = ('ngx_module_libs="' +
-        str(args.backend / 'libngx_http_cache_purge_index.a') + ' ' +
         str(args.backend / 'libngx_http_cache_rocksdb.a') + ' ' +
         subprocess.check_output(['pkg-config', '--libs', '--static', 'rocksdb'],
                                 text=True).strip() + ' -lstdc++ -pthread"\n')
@@ -137,7 +140,7 @@ if args.sanitize:
     os.environ['UBSAN_OPTIONS'] = 'halt_on_error=1:print_stacktrace=1'
 print('BUILD', root, flush=True)
 backend_hashes = {name: hashlib.sha256((args.backend / name).read_bytes()).hexdigest()
-                  for name in ('libngx_http_cache_purge_index.a', 'libngx_http_cache_rocksdb.a')} if args.backend else {}
+                  for name in ('libngx_http_cache_rocksdb.a',)} if args.backend else {}
 try:
     with (root / 'build.log').open('a' if args.reuse_build else 'w') as log:
         if args.reuse_build:
@@ -341,6 +344,14 @@ if args.public_module:
             proxy_cache test;
             proxy_cache_key $uri;
             proxy_cache_valid 200 1h;
+            proxy_pass http://127.0.0.1:{origin.server_port};
+            add_header X-Cache $upstream_cache_status always;
+        }}
+        location = /unmanaged-shared {{
+            proxy_cache_purge off;
+            proxy_cache test;
+            proxy_cache_key /item;
+            proxy_cache_use_stale error http_500;
             proxy_pass http://127.0.0.1:{origin.server_port};
             add_header X-Cache $upstream_cache_status always;
         }}
@@ -762,6 +773,11 @@ try:
         assert response['body'] == 'body-v1'
     checks.append('strict invalidation blocks failed-origin stale; unpatched cores retain native fallback')
 
+    if args.public_module:
+        unmanaged = request('/unmanaged-shared')
+        assert unmanaged['cache'] == 'STALE' and unmanaged['body'] == 'body-v1', unmanaged
+        checks.append('a disabled location sharing the same cache key keeps its own stale settings')
+
     state['fail'] = False
     response = request()
     assert response['cache'] == 'REVALIDATED' and response['body'] == 'body-v1', response
@@ -898,6 +914,7 @@ try:
                               (run / 'error.log').read_text())
         before = len(previous)
         old_workers = previous[-2:]
+        previous_owner = owner_placement() if args.public_module else None
         process.send_signal(signal.SIGHUP)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -909,15 +926,20 @@ try:
             raise AssertionError('reload did not start replacement workers')
         while time.monotonic() < deadline:
             messages = (run / 'error.log').read_text()
-            if all(f'worker process {pid} exited with code 0' in messages
-                   for pid in old_workers):
+            workers_done = all(f'worker process {pid} exited with code 0' in messages
+                               for pid in old_workers)
+            manager_done = (not previous_owner or
+                            f'cache manager process {previous_owner} exited with code 0' in messages)
+            if workers_done and manager_done:
                 break
             time.sleep(.02)
         else:
-            raise AssertionError('old workers did not finish reload handoff')
+            raise AssertionError('old workers or cache manager did not finish reload handoff')
         ready()
         if args.public_module:
+            assert finished(5)['affected'] == 1
             owner = owner_placement()
+            assert owner != previous_owner
             before = (run / 'error.log').read_text().count('start cache manager process ')
             os.kill(int(owner), signal.SIGKILL)
             expected_manager_exits.append(owner)
@@ -925,6 +947,9 @@ try:
             while (run / 'error.log').read_text().count('start cache manager process ') <= before:
                 assert time.monotonic() < deadline, 'master did not respawn cache manager'
                 time.sleep(.02)
+            # SIGKILL leaves the old readiness flag set. A completed query
+            # proves the replacement manager owns the durable store.
+            assert finished(5)['affected'] == 1
             ready()
             assert owner_placement() != owner
             checks.append('nginx master respawns a killed cache manager without restarting HTTP workers')

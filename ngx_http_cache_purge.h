@@ -21,9 +21,9 @@ typedef struct {
 
 
 /* Background-only native file operations. No module metadata is stored. */
-ngx_int_t ngx_http_cache_purge_native_file(const char *name,
+ngx_int_t ngx_http_cache_purge_native_file(u_char *name,
     ngx_uint_t invalidate, ngx_file_uniq_t expected,
-    ngx_http_cache_purge_native_file_t *result);
+    ngx_http_cache_purge_native_file_t *result, ngx_log_t *log);
 
 typedef enum {
     NGX_HTTP_CACHE_PURGE_NODE_READ = 0,
@@ -75,14 +75,17 @@ typedef enum {
  * Queued work owns its strings in the trailing allocation. It contains no
  * request, cache-node, shared-memory or database pointers.
  */
+typedef union {
+    ngx_http_cache_purge_entry_t  entry;
+    ngx_http_cache_purge_job_t    job;
+} ngx_http_cache_purge_data_t;
+
+
 typedef struct {
     ngx_uint_t                    type;
     size_t                        size;
     ngx_http_cache_purge_match_t  match;
-    union {
-        ngx_http_cache_purge_entry_t  entry;
-        ngx_http_cache_purge_job_t    job;
-    } data;
+    ngx_http_cache_purge_data_t   data;
 } ngx_http_cache_purge_work_t;
 
 
@@ -107,7 +110,7 @@ ngx_int_t ngx_http_cache_purge_state_enqueue(
  */
 ngx_int_t ngx_http_cache_purge_state_take(ngx_http_cache_purge_state_t *state,
     ngx_http_cache_purge_work_t *work,
-    ngx_http_cache_purge_message_t **message);
+    ngx_http_cache_purge_message_t **message, ngx_uint_t records_only);
 void ngx_http_cache_purge_state_complete(ngx_http_cache_purge_state_t *state,
     ngx_http_cache_purge_message_t *message, int result, const void *output);
 ngx_int_t ngx_http_cache_purge_state_poll(ngx_http_cache_purge_state_t *state,
@@ -137,6 +140,21 @@ void ngx_http_cache_purge_state_stats(ngx_http_cache_purge_state_t *state,
     ngx_uint_t *rules, ngx_uint_t *messages, size_t *bytes);
 void ngx_http_cache_purge_state_cleanup_stats(
     ngx_http_cache_purge_state_t *state, uint64_t stats[3]);
+
+/* Cache manager access to shared state. */
+void ngx_http_cache_purge_state_open(ngx_http_cache_purge_state_t *state);
+void ngx_http_cache_purge_state_loaded(ngx_http_cache_purge_state_t *state);
+void ngx_http_cache_purge_state_close(ngx_http_cache_purge_state_t *state);
+ngx_uint_t ngx_http_cache_purge_state_drain(ngx_http_cache_purge_state_t *state,
+    u_char id[16]);
+ngx_uint_t ngx_http_cache_purge_state_pending(
+    ngx_http_cache_purge_state_t *state);
+void ngx_http_cache_purge_state_account(ngx_http_cache_purge_state_t *state,
+    ngx_uint_t retained, ngx_uint_t failed);
+void ngx_http_cache_purge_state_result(ngx_http_cache_purge_job_t *dst,
+    const ngx_http_cache_purge_job_t *src);
+ngx_int_t ngx_http_cache_purge_copy_job(ngx_http_cache_purge_work_t *work,
+    const ngx_http_cache_purge_job_t *job);
 
 typedef struct ngx_http_cache_purge_owner_s  ngx_http_cache_purge_owner_t;
 
@@ -245,7 +263,8 @@ ngx_int_t ngx_http_cache_purge_early_guard(ngx_http_request_t *r,
     time_t started, u_char *id);
 #endif
 
-ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value);
+ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value,
+    ngx_str_t *host);
 ngx_int_t ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 ngx_int_t ngx_http_cache_purge_propagation_variable(ngx_http_request_t *r,

@@ -49,25 +49,6 @@ static unsigned  ngx_http_cache_purge_checks;
     } while (0)
 
 
-/* Use the actual nginx slab and mutex; replace logging and debug traps. */
-void
-ngx_debug_point(void)
-{
-    abort();
-}
-
-
-void
-ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
-    const char *fmt, ...)
-{
-    if (level <= NGX_LOG_ALERT) {
-        fprintf(stderr, "unexpected nginx allocator/mutex error: %s\n", fmt);
-        abort();
-    }
-}
-
-
 static ngx_http_cache_rocksdb_bytes_t
 ngx_http_cache_purge_text(const char *text)
 {
@@ -628,7 +609,6 @@ ngx_http_cache_purge_test_main(void)
     ngx_http_cache_rocksdb_error_t    error;
     ngx_http_cache_rocksdb_options_t  options;
     char                              database[] = "/tmp/cache-state-XXXXXX";
-    int                               duplicate;
 
 #endif
 
@@ -660,7 +640,7 @@ ngx_http_cache_purge_test_main(void)
     zone.data = &state;
     ngx_expect(ngx_http_cache_purge_state_init(&zone, NULL) == NGX_OK);
     baseline = pool->pfree;
-    work = malloc(NGX_HTTP_CACHE_PURGE_MESSAGE_MAX);
+    work = ngx_alloc(NGX_HTTP_CACHE_PURGE_MESSAGE_MAX, &log);
     ngx_expect(work != NULL);
     memset(&entry, 0, sizeof(entry));
     entry.url = ngx_http_cache_purge_text("http://a.test/one");
@@ -688,7 +668,9 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(
         ngx_http_cache_purge_state_poll(&state, &message, &code, &result)
         == NGX_AGAIN);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 1)
+               == NGX_DECLINED && taken == NULL);
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_expect(taken == message && work->type == NGX_HTTP_CACHE_PURGE_SUBMIT
                && work->data.job.select.value.data[7] == 'a'
@@ -701,12 +683,14 @@ ngx_http_cache_purge_test_main(void)
     ngx_http_cache_rocksdb_init_options(&options);
     ngx_expect(ngx_http_cache_rocksdb_open(database, &options, &store, &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_catalog_open(store, &catalog, &error)
+    ngx_expect(ngx_http_cache_purge_catalog_open(store, &log, &catalog,
+                                                 &error)
                == 0);
-    ngx_expect(ngx_http_cache_purge_jobs_open(store, catalog, &jobs, &error)
+    ngx_expect(ngx_http_cache_purge_jobs_open(store, catalog, &log, &jobs,
+                                              &error)
                == 0);
     ngx_expect(ngx_http_cache_purge_job_submit(jobs, &work->data.job,
-                                               &duplicate, &error)
+                                               &result, &error)
                == 0);
     ngx_expect(ngx_http_cache_purge_state_match(&state, &entry, 201, &match)
                == NGX_DECLINED);
@@ -762,7 +746,7 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(ngx_http_cache_purge_state_enqueue(
                    &state, NGX_HTTP_CACHE_PURGE_SUBMIT, &job, &message)
                == NGX_OK);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_http_cache_purge_state_complete(&state, taken,
                                         NGX_HTTP_CACHE_ROCKSDB_IO, NULL);
@@ -779,7 +763,7 @@ ngx_http_cache_purge_test_main(void)
                == NGX_OK);
     ngx_http_cache_purge_state_detach(&state, &message);
     ngx_expect(message == NULL);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_http_cache_purge_state_complete(&state, taken, 0, &work->data.job);
     ngx_expect(ngx_http_cache_purge_state_match(&state, &entry, 201, &match)
@@ -945,6 +929,31 @@ ngx_http_cache_purge_test_main(void)
     ngx_http_cache_purge_empty(&state);
     ngx_expect(pool->pfree == baseline);
 
+    /* Only populated TAGs are copied, including the last slot at capacity. */
+    memset(&entry, 0, sizeof(entry));
+    entry.url = ngx_http_cache_purge_text("http://a.test/tags");
+    entry.tag_count = NGX_HTTP_CACHE_PURGE_TAG_MAX;
+
+    for (i = 0; i < entry.tag_count; i++) {
+        entry.tags[i] = ngx_http_cache_purge_text("tag");
+    }
+
+    entry.tags[i - 1] = ngx_http_cache_purge_text("last");
+    ngx_expect(ngx_http_cache_purge_state_enqueue(
+                   &state, NGX_HTTP_CACHE_PURGE_RECORD, &entry, &message)
+               == NGX_OK);
+    entry.tag_count++;
+    ngx_expect(ngx_http_cache_purge_state_enqueue(
+                   &state, NGX_HTTP_CACHE_PURGE_RECORD, &entry, &message)
+               == NGX_ERROR);
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 1)
+               == NGX_OK);
+    ngx_expect(work->data.entry.tag_count == NGX_HTTP_CACHE_PURGE_TAG_MAX
+               && work->data.entry.tags[i - 1].len == 4
+               && memcmp(work->data.entry.tags[i - 1].data, "last", 4) == 0);
+    ngx_http_cache_purge_state_complete(&state, taken, 0, NULL);
+    ngx_http_cache_purge_empty(&state);
+
     /* Queue count and byte limits are independent of the object count. */
 
     for (i = 0; i < 256; i++) {
@@ -953,12 +962,14 @@ ngx_http_cache_purge_test_main(void)
                    == NGX_OK);
     }
 
+    ngx_http_cache_purge_state_stats(&state, &rules, &messages, &bytes);
+    ngx_expect(messages == 256 && bytes / messages < ngx_pagesize / 2);
     ngx_expect(ngx_http_cache_purge_state_enqueue(
                    &state, NGX_HTTP_CACHE_PURGE_STATUS, &job, &message)
                == NGX_BUSY);
 
     for (i = 0; i < 256; i++) {
-        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                    == NGX_OK);
         ngx_http_cache_purge_state_complete(
             &state, taken, NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND, NULL);
@@ -970,7 +981,7 @@ ngx_http_cache_purge_test_main(void)
 
     ngx_http_cache_purge_empty(&state);
 
-    large = malloc(32768);
+    large = ngx_alloc(32768, &log);
     ngx_expect(large != NULL);
     memset(large, 'x', 32768);
     entry.url.data = (u_char *) large;
@@ -992,10 +1003,10 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(ngx_http_cache_purge_state_enqueue(
                    &state, NGX_HTTP_CACHE_PURGE_RECORD, &entry, &message)
                == NGX_BUSY);
-    free(large);
+    ngx_free(large);
 
     for (i = 0; i < 4; i++) {
-        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                    == NGX_OK
                    && work->data.entry.url.data[100] == 'x');
         ngx_http_cache_purge_state_complete(&state, taken, 0, NULL);
@@ -1032,7 +1043,7 @@ ngx_http_cache_purge_test_main(void)
     }
 
     ngx_expect(read(ready[0], &byte, 1) == 1);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_http_cache_purge_state_complete(&state, taken, 0, &work->data.job);
     ngx_expect(write(done[1], "d", 1) == 1);
@@ -1055,7 +1066,7 @@ ngx_http_cache_purge_test_main(void)
 
     if (child == 0) {
         ngx_pid = getpid();
-        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+        ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                    == NGX_OK);
         _exit(0);
     }
@@ -1063,7 +1074,7 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(waitpid(child, &status, 0) == child && WIFEXITED(status)
                && WEXITSTATUS(status) == 0);
     ngx_http_cache_purge_state_collect(&state, 504);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_http_cache_purge_state_complete(&state, taken, 0, &work->data.job);
     ngx_expect(
@@ -1090,7 +1101,7 @@ ngx_http_cache_purge_test_main(void)
 
     ngx_expect(waitpid(child, &status, 0) == child && WIFEXITED(status)
                && WEXITSTATUS(status) == 0);
-    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken)
+    ngx_expect(ngx_http_cache_purge_state_take(&state, work, &taken, 0)
                == NGX_OK);
     ngx_http_cache_purge_state_complete(&state, taken, 0, &work->data.job);
     ngx_http_cache_purge_state_collect(&state, 506);
@@ -1113,7 +1124,7 @@ ngx_http_cache_purge_test_main(void)
     ngx_expect(pool->pfree == baseline);
     ngx_shmtx_destroy(&pool->mutex);
     ngx_expect(munmap(zone.shm.addr, zone.shm.size) == 0);
-    free(work);
+    ngx_free(work);
     printf("%u shared-state checks passed\n", ngx_http_cache_purge_checks);
 
     return 0;

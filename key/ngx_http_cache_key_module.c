@@ -63,12 +63,13 @@ static ngx_int_t ngx_http_cache_key_join(ngx_http_request_t *r,
     ngx_http_cache_key_ctx_t *ctx, ngx_uint_t field);
 static ngx_int_t ngx_http_cache_key_add_variables(ngx_conf_t *cf);
 static ngx_int_t ngx_http_cache_key_get_value(ngx_http_request_t *r,
-    ngx_http_cache_key_field_e field, ngx_str_t *value);
+    ngx_http_cache_key_field_e field, ngx_str_t *value, ngx_str_t *host);
 static ngx_int_t ngx_http_cache_key_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_cache_key_eval(ngx_http_request_t *r,
     ngx_http_cache_key_ctx_t *ctx, ngx_uint_t field);
-ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value);
+ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value,
+    ngx_str_t *host);
 
 
 static ngx_command_t  ngx_http_cache_key_commands[] = {
@@ -434,7 +435,7 @@ ngx_http_cache_key_join(ngx_http_request_t *r,
     if (field == NGX_HTTP_CACHE_KEY_URL) {
         first = NGX_HTTP_CACHE_KEY_SCHEME;
         last = NGX_HTTP_CACHE_KEY_URI;
-        n = 3;
+        n = sizeof("://") - 1;
 
     } else {
         first = NGX_HTTP_CACHE_KEY_NAMESPACE;
@@ -448,17 +449,24 @@ ngx_http_cache_key_join(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
+        if (field == NGX_HTTP_CACHE_KEY_URL) {
+            if (ctx->value[i].len > NGX_MAX_SIZE_T_VALUE - n) {
+                return NGX_ERROR;
+            }
+
+            n += ctx->value[i].len;
+            continue;
+        }
+
         for (j = 0; j < ctx->value[i].len; j++) {
             c = ctx->value[i].data[j];
             extra = 1;
 
-            if (field != NGX_HTTP_CACHE_KEY_URL) {
-                if (c == 0x1f) {
-                    extra = 4;
+            if (c == 0x1f) {
+                extra = 4;
 
-                } else if (c == '\\') {
-                    extra = 2;
-                }
+            } else if (c == '\\') {
+                extra = 2;
             }
 
             if (n > NGX_MAX_SIZE_T_VALUE - extra) {
@@ -479,21 +487,30 @@ ngx_http_cache_key_join(ngx_http_request_t *r,
     ctx->value[field].len = n;
 
     for (i = first; i <= last; i++) {
-        if (i != first) {
-            if (field != NGX_HTTP_CACHE_KEY_URL) {
-                *p++ = 0x1f;
-            } else if (i == NGX_HTTP_CACHE_KEY_HOST) {
-                p = ngx_cpymem(p, "://", 3);
+        if (field == NGX_HTTP_CACHE_KEY_URL) {
+            if (i == NGX_HTTP_CACHE_KEY_HOST) {
+                p = ngx_cpymem(p, "://", sizeof("://") - 1);
             }
+
+            if (ctx->value[i].len) {
+                p = ngx_cpymem(p, ctx->value[i].data, ctx->value[i].len);
+            }
+
+            continue;
+        }
+
+        if (i != first) {
+            *p++ = 0x1f;
         }
 
         for (j = 0; j < ctx->value[i].len; j++) {
             c = ctx->value[i].data[j];
 
-            if (field != NGX_HTTP_CACHE_KEY_URL && c == 0x1f) {
+            if (c == 0x1f) {
                 p = ngx_cpymem(p, "\\x1F", 4);
+
             } else {
-                if (field != NGX_HTTP_CACHE_KEY_URL && c == '\\') {
+                if (c == '\\') {
                     *p++ = '\\';
                 }
 
@@ -586,7 +603,7 @@ ngx_http_cache_key_eval(ngx_http_request_t *r,
 
 static ngx_int_t
 ngx_http_cache_key_get_value(ngx_http_request_t *r,
-    ngx_http_cache_key_field_e field, ngx_str_t *value)
+    ngx_http_cache_key_field_e field, ngx_str_t *value, ngx_str_t *host)
 {
     ngx_int_t                  rc;
     ngx_http_cache_key_ctx_t   local;
@@ -606,6 +623,10 @@ ngx_http_cache_key_get_value(ngx_http_request_t *r,
 
     if (rc == NGX_OK) {
         *value = ctx->value[field];
+
+        if (host != NULL) {
+            *host = ctx->value[NGX_HTTP_CACHE_KEY_HOST];
+        }
     }
 
     return rc;
@@ -619,7 +640,7 @@ ngx_http_cache_key_variable(ngx_http_request_t *r,
     ngx_str_t  value;
 
     if (ngx_http_cache_key_get_value(r, (ngx_http_cache_key_field_e) data,
-                                     &value)
+                                     &value, NULL)
         != NGX_OK)
     {
         return NGX_ERROR;
@@ -636,7 +657,9 @@ ngx_http_cache_key_variable(ngx_http_request_t *r,
 
 
 ngx_int_t
-ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value)
+ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value,
+    ngx_str_t *host)
 {
-    return ngx_http_cache_key_get_value(r, NGX_HTTP_CACHE_KEY_URL, value);
+    return ngx_http_cache_key_get_value(r, NGX_HTTP_CACHE_KEY_URL, value,
+                                        host);
 }

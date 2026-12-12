@@ -5,9 +5,6 @@
 
 
 #include "ngx_http_cache_purge_internal.h"
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
 
 
 #define NGX_HTTP_CACHE_PURGE_JOB_TEXT    NGX_HTTP_CACHE_PURGE_TAG_LIST_MAX
@@ -29,10 +26,6 @@ struct ngx_http_cache_purge_jobs_s {
 
 static int ngx_http_cache_purge_job_error(
     ngx_http_cache_rocksdb_error_t *error, int code, const char *message);
-static unsigned char *ngx_http_cache_purge_job_number(unsigned char *p,
-    uint64_t value, size_t size);
-static uint64_t ngx_http_cache_purge_job_decode(const unsigned char *p,
-    size_t size);
 static int ngx_http_cache_purge_job_valid(
     const ngx_http_cache_purge_job_t *job);
 static size_t ngx_http_cache_purge_job_encode(
@@ -40,8 +33,6 @@ static size_t ngx_http_cache_purge_job_encode(
 static int ngx_http_cache_purge_job_save(ngx_http_cache_purge_jobs_t *jobs,
     const ngx_http_cache_purge_job_t *job, int durable,
     ngx_http_cache_rocksdb_error_t *error);
-static int ngx_http_cache_purge_job_equal(ngx_http_cache_rocksdb_bytes_t a,
-    ngx_http_cache_rocksdb_bytes_t b);
 
 
 static ngx_http_cache_rocksdb_bytes_t  ngx_http_cache_purge_job_empty = { NULL,
@@ -54,36 +45,11 @@ ngx_http_cache_purge_job_error(ngx_http_cache_rocksdb_error_t *error, int code,
 {
     if (error != NULL) {
         error->code = code;
-        snprintf(error->message, sizeof(error->message), "%s", message);
+        ngx_cpystrn((u_char *) error->message, (u_char *) message,
+                    sizeof(error->message));
     }
 
     return code;
-}
-
-
-static unsigned char *
-ngx_http_cache_purge_job_number(unsigned char *p, uint64_t value, size_t size)
-{
-    while (size) {
-        *p++ = (unsigned char) (value >> (--size * 8));
-    }
-
-    return p;
-}
-
-
-static uint64_t
-ngx_http_cache_purge_job_decode(const unsigned char *p, size_t size)
-{
-    uint64_t  value;
-
-    value = 0;
-
-    while (size--) {
-        value = (value << 8) | *p++;
-    }
-
-    return value;
 }
 
 
@@ -107,7 +73,7 @@ ngx_http_cache_purge_job_valid(const ngx_http_cache_purge_job_t *job)
     }
 
     if (s->type == NGX_HTTP_CACHE_PURGE_SELECT_TAG
-        && ngx_http_cache_purge_select_tags(s->value, tags, &count) != 0)
+        && ngx_http_cache_purge_select_tags(s->value, tags, &count, 1) != 0)
     {
         return 0;
     }
@@ -119,7 +85,8 @@ ngx_http_cache_purge_job_valid(const ngx_http_cache_purge_job_t *job)
     text[4] = job->bookmark;
 
     for (i = 0; i < 5; i++) {
-        maximum = i == 4 ? NGX_HTTP_CACHE_PURGE_JOB_TOKEN : 32768;
+        maximum = (i == 4) ? NGX_HTTP_CACHE_PURGE_JOB_TOKEN
+                           : NGX_HTTP_CACHE_PURGE_TEXT;
 
         if (i == 0 && s->type == NGX_HTTP_CACHE_PURGE_SELECT_TAG) {
             maximum = NGX_HTTP_CACHE_PURGE_TAG_LIST_MAX;
@@ -144,19 +111,17 @@ ngx_http_cache_purge_job_encode(ngx_http_cache_purge_jobs_t *jobs,
     unsigned char                  *p;
     ngx_http_cache_rocksdb_bytes_t  text[5];
 
-    p = jobs->output;
-    memcpy(p, "PJ2", 4);
-    p += 4;
+    p = ngx_cpymem(jobs->output, "PJ2", 4);
     *p++ = (unsigned char) job->select.type;
     *p++ = (unsigned char) job->select.host_scope;
     *p++ = (unsigned char) job->action;
     *p++ = (unsigned char) job->done;
-    p = ngx_http_cache_purge_job_number(p, job->issued, 8);
-    p = ngx_http_cache_purge_job_number(p, job->retain_until, 8);
-    p = ngx_http_cache_purge_job_number(p, job->visited, 8);
-    p = ngx_http_cache_purge_job_number(p, job->affected, 8);
-    p = ngx_http_cache_purge_job_number(p, job->skipped, 8);
-    p = ngx_http_cache_purge_job_number(p, job->error, 4);
+    p = ngx_http_cache_purge_write_uint(p, job->issued, 8);
+    p = ngx_http_cache_purge_write_uint(p, job->retain_until, 8);
+    p = ngx_http_cache_purge_write_uint(p, job->visited, 8);
+    p = ngx_http_cache_purge_write_uint(p, job->affected, 8);
+    p = ngx_http_cache_purge_write_uint(p, job->skipped, 8);
+    p = ngx_http_cache_purge_write_uint(p, job->error, 4);
     text[0] = job->select.value;
     text[1] = job->select.namespace_value;
     text[2] = job->select.misc;
@@ -164,13 +129,12 @@ ngx_http_cache_purge_job_encode(ngx_http_cache_purge_jobs_t *jobs,
     text[4] = job->bookmark;
 
     for (i = 0; i < 5; i++) {
-        p = ngx_http_cache_purge_job_number(p, text[i].len, 4);
+        p = ngx_http_cache_purge_write_uint(p, text[i].len, 4);
     }
 
     for (i = 0; i < 5; i++) {
         if (text[i].len != 0) {
-            memcpy(p, text[i].data, text[i].len);
-            p += text[i].len;
+            p = ngx_cpymem(p, text[i].data, text[i].len);
         }
     }
 
@@ -188,11 +152,11 @@ ngx_http_cache_purge_job_save(ngx_http_cache_purge_jobs_t *jobs,
     ngx_http_cache_rocksdb_mutation_t  rows[2];
 
     length = ngx_http_cache_purge_job_encode(jobs, job);
-    memset(rows, 0, sizeof(rows));
+    ngx_memzero(rows, sizeof(rows));
     keys[0][0] = 'J';
     keys[1][0] = 'Q';
-    memcpy(keys[0] + 1, job->id, 16);
-    memcpy(keys[1] + 1, job->id, 16);
+    ngx_memcpy(keys[0] + 1, job->id, 16);
+    ngx_memcpy(keys[1] + 1, job->id, 16);
     rows[0].key.data = keys[0];
     rows[0].key.len = sizeof(keys[0]);
     rows[0].value.data = jobs->output;
@@ -214,8 +178,8 @@ ngx_http_cache_purge_job_save(ngx_http_cache_purge_jobs_t *jobs,
 
 int
 ngx_http_cache_purge_jobs_open(ngx_http_cache_rocksdb_t *store,
-    ngx_http_cache_purge_catalog_t *catalog, ngx_http_cache_purge_jobs_t **out,
-    ngx_http_cache_rocksdb_error_t *error)
+    ngx_http_cache_purge_catalog_t *catalog, ngx_log_t *log,
+    ngx_http_cache_purge_jobs_t **out, ngx_http_cache_rocksdb_error_t *error)
 {
     ngx_http_cache_purge_jobs_t  *jobs;
 
@@ -229,8 +193,7 @@ ngx_http_cache_purge_jobs_open(ngx_http_cache_rocksdb_t *store,
         return NGX_HTTP_CACHE_ROCKSDB_INVALID;
     }
 
-    jobs = calloc(1, sizeof(*jobs));
-
+    jobs = ngx_alloc(sizeof(*jobs), log);
     if (jobs == NULL) {
         return ngx_http_cache_purge_job_error(
             error, NGX_HTTP_CACHE_ROCKSDB_LIMIT, "cannot allocate purge jobs");
@@ -247,7 +210,7 @@ ngx_http_cache_purge_jobs_open(ngx_http_cache_rocksdb_t *store,
 void
 ngx_http_cache_purge_jobs_close(ngx_http_cache_purge_jobs_t *jobs)
 {
-    free(jobs);
+    ngx_free(jobs);
 }
 
 
@@ -264,7 +227,7 @@ ngx_http_cache_purge_job_get(ngx_http_cache_purge_jobs_t *jobs,
     ngx_http_cache_rocksdb_bytes_t   key, text[5];
 
     raw[0] = 'J';
-    memcpy(raw + 1, id, 16);
+    ngx_memcpy(raw + 1, id, 16);
     key.data = raw;
     key.len = sizeof(raw);
     value.data = jobs->input;
@@ -277,28 +240,28 @@ ngx_http_cache_purge_job_get(ngx_http_cache_purge_jobs_t *jobs,
     }
 
     if (value.length < NGX_HTTP_CACHE_PURGE_JOB_HEADER
-        || memcmp(value.data, "PJ2", 4) != 0)
+        || ngx_memcmp(value.data, "PJ2", 4) != 0)
     {
         goto corrupt;
     }
 
-    memset(job, 0, sizeof(*job));
-    memcpy(job->id, raw + 1, 16);
+    ngx_memzero(job, sizeof(*job));
+    ngx_memcpy(job->id, raw + 1, 16);
     p = value.data;
     job->select.type = p[4];
     job->select.host_scope = p[5];
     job->action = p[6];
     job->done = p[7];
-    job->issued = ngx_http_cache_purge_job_decode(p + 8, 8);
-    job->retain_until = ngx_http_cache_purge_job_decode(p + 16, 8);
-    job->visited = ngx_http_cache_purge_job_decode(p + 24, 8);
-    job->affected = ngx_http_cache_purge_job_decode(p + 32, 8);
-    job->skipped = ngx_http_cache_purge_job_decode(p + 40, 8);
-    job->error = (uint32_t) ngx_http_cache_purge_job_decode(p + 48, 4);
+    job->issued = ngx_http_cache_purge_read_uint(p + 8, 8);
+    job->retain_until = ngx_http_cache_purge_read_uint(p + 16, 8);
+    job->visited = ngx_http_cache_purge_read_uint(p + 24, 8);
+    job->affected = ngx_http_cache_purge_read_uint(p + 32, 8);
+    job->skipped = ngx_http_cache_purge_read_uint(p + 40, 8);
+    job->error = (uint32_t) ngx_http_cache_purge_read_uint(p + 48, 4);
     offset = NGX_HTTP_CACHE_PURGE_JOB_HEADER;
 
     for (i = 0; i < 5; i++) {
-        length = (size_t) ngx_http_cache_purge_job_decode(p + 52 + i * 4, 4);
+        length = (size_t) ngx_http_cache_purge_read_uint(p + 52 + i * 4, 4);
 
         if (length > value.length - offset) {
             goto corrupt;
@@ -326,24 +289,15 @@ corrupt:
 }
 
 
-static int
-ngx_http_cache_purge_job_equal(ngx_http_cache_rocksdb_bytes_t a,
-    ngx_http_cache_rocksdb_bytes_t b)
-{
-    return a.len == b.len
-           && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
-}
-
-
 int
 ngx_http_cache_purge_job_submit(ngx_http_cache_purge_jobs_t *jobs,
-    const ngx_http_cache_purge_job_t *input, int *duplicate,
+    const ngx_http_cache_purge_job_t *input,
+    ngx_http_cache_purge_job_t *accepted,
     ngx_http_cache_rocksdb_error_t *error)
 {
     int                         rc;
     ngx_http_cache_purge_job_t  job, old;
 
-    *duplicate = 0;
     job = *input;
     job.done = 0;
     job.visited = job.affected = job.skipped = job.error = 0;
@@ -357,7 +311,12 @@ ngx_http_cache_purge_job_submit(ngx_http_cache_purge_jobs_t *jobs,
     rc = ngx_http_cache_purge_job_get(jobs, job.id, &old, error);
 
     if (rc == NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND) {
-        return ngx_http_cache_purge_job_save(jobs, &job, 1, error);
+        rc = ngx_http_cache_purge_job_save(jobs, &job, 1, error);
+        if (rc == 0) {
+            *accepted = job;
+        }
+
+        return rc;
     }
 
     if (rc != 0) {
@@ -365,20 +324,14 @@ ngx_http_cache_purge_job_submit(ngx_http_cache_purge_jobs_t *jobs,
     }
 
     if (job.issued != old.issued || job.action != old.action
-        || job.select.type != old.select.type
-        || job.select.host_scope != old.select.host_scope
-        || !ngx_http_cache_purge_job_equal(job.select.value, old.select.value)
-        || !ngx_http_cache_purge_job_equal(job.select.namespace_value,
-                                           old.select.namespace_value)
-        || !ngx_http_cache_purge_job_equal(job.select.misc, old.select.misc)
-        || !ngx_http_cache_purge_job_equal(job.select.host, old.select.host))
+        || !ngx_http_cache_purge_select_equal(&job.select, &old.select))
     {
         return ngx_http_cache_purge_job_error(error,
                                               NGX_HTTP_CACHE_ROCKSDB_CONFLICT,
                                               "purge operation id is reused");
     }
 
-    *duplicate = 1;
+    *accepted = old;
 
     return 0;
 }
@@ -401,7 +354,7 @@ ngx_http_cache_purge_job_next(ngx_http_cache_purge_jobs_t *jobs,
 
     if (after != NULL) {
         last[0] = 'Q';
-        memcpy(last + 1, after, 16);
+        ngx_memcpy(last + 1, after, 16);
         resume.data = last;
         resume.len = sizeof(last);
     }
@@ -417,7 +370,7 @@ ngx_http_cache_purge_job_next(ngx_http_cache_purge_jobs_t *jobs,
 
     key.data = raw;
     key.capacity = sizeof(raw);
-    memset(&value, 0, sizeof(value));
+    ngx_memzero(&value, sizeof(value));
     rc = ngx_http_cache_rocksdb_cursor_next(cursor, &key, &value, error);
     ngx_http_cache_rocksdb_cursor_close(&cursor, NULL);
 
@@ -463,7 +416,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
     }
 
     if (job->bookmark.len != 0) {
-        memcpy(jobs->token, job->bookmark.data, job->bookmark.len);
+        ngx_memcpy(jobs->token, job->bookmark.data, job->bookmark.len);
     }
 
     job->bookmark.data = jobs->token;
@@ -495,7 +448,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
 
         if (result == NGX_HTTP_CACHE_ROCKSDB_BUSY) {
             bookmark = ngx_http_cache_purge_scan_bookmark(scan);
-            memcpy(jobs->token, bookmark.data, bookmark.len);
+            ngx_memcpy(jobs->token, bookmark.data, bookmark.len);
             job->bookmark.len = bookmark.len;
             result = 0;
             break;
@@ -557,12 +510,12 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
 
         job->visited++;
         bookmark = ngx_http_cache_purge_scan_bookmark(scan);
-        memcpy(jobs->token, bookmark.data, bookmark.len);
+        ngx_memcpy(jobs->token, bookmark.data, bookmark.len);
         job->bookmark.len = bookmark.len;
     }
 
     ngx_http_cache_purge_scan_close(scan);
-    memset(&saved, 0, sizeof(saved));
+    ngx_memzero(&saved, sizeof(saved));
 
     if (result != 0) {
         job->error = (uint32_t) result;

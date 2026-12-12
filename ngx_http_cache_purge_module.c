@@ -426,7 +426,7 @@ ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf)
         return NULL;
     }
 
-    if (ngx_array_init(&main->locations, cf->pool, 4, sizeof(void **))
+    if (ngx_array_init(&main->locations, cf->temp_pool, 4, sizeof(void **))
         != NGX_OK)
     {
         return NULL;
@@ -1306,7 +1306,7 @@ ngx_http_cache_purge_init_process(ngx_cycle_t *cycle)
     }
 
     if (ngx_process != NGX_PROCESS_HELPER && main->state.channel[0] != -1) {
-        (void) close(main->state.channel[0]);
+        (void) ngx_close_file(main->state.channel[0]);
         main->state.channel[0] = -1;
     }
 

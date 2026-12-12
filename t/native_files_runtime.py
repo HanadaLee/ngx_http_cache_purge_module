@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import tempfile
 
@@ -22,22 +21,11 @@ args = parser.parse_args()
 repo = Path(__file__).resolve().parent.parent
 root = Path(tempfile.mkdtemp(prefix='cache-native-files-'))
 binary = root / 'native-files'
-command = ['cc', '-std=gnu89', '-Wall', '-Wextra', '-Werror', '-O2', '-g',
-           '-Dngx_http_cache_purge_test_main=main', '-ffunction-sections',
-           '-fdata-sections', '-Wl,--gc-sections']
-if args.sanitize:
-    command += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
-if args.extension:
-    command.append('-DNGX_EXT=1')
-for name in ('objs', 'src/core', 'src/event', 'src/event/modules',
-             'src/event/quic', 'src/os/unix', 'src/http', 'src/http/modules',
-             'src/http/v2', 'src/http/v3'):
-    command += ['-I', str(args.nginx / name)]
-compile_command = command + ['-I', str(repo)]
-command += ['-I', str(repo), str(repo / 'ngx_http_cache_purge_files.c'),
-            str(repo / 't/ngx_http_cache_purge_native_files_test.c'),
-            '-o', str(binary)]
-subprocess.run(command, check=True)
+build = ['make', '-C', str(repo / 't'), 'NGINX_SOURCE=' + str(args.nginx.resolve()),
+         'NATIVE_DIR=' + str(root), 'SANITIZE=' + str(int(args.sanitize)),
+         'EXTENSION=' + str(int(args.extension)),
+         'BUILD_DIR=' + (str(args.backend.resolve()) if args.backend else '')]
+subprocess.run([*build, 'native-files'], check=True)
 
 def run(*arguments):
     result = subprocess.run([str(binary), *map(str, arguments)],
@@ -117,25 +105,8 @@ checks.append('no metadata or sidecar files are created')
 
 jobs_result = None
 if args.backend:
-    objects = []
-    for source in ('ngx_http_cache_purge_files.c',
-                   't/ngx_http_cache_purge_jobs_test.c'):
-        obj = root / (Path(source).stem + '.o')
-        subprocess.run(compile_command + [
-            '-DNGX_HTTP_CACHE_PURGE_NATIVE_TEST=1',
-            '-Wdeclaration-after-statement', '-c', str(repo / source),
-            '-o', str(obj)], check=True)
-        objects.append(str(obj))
     jobs_binary = root / 'native-jobs'
-    libraries = shlex.split(subprocess.check_output(
-        ['pkg-config', '--libs', '--static', 'rocksdb'], text=True))
-    link = ['c++', '-Wl,--gc-sections', *objects,
-            str(args.backend / 'libngx_http_cache_purge_index.a'),
-            str(args.backend / 'libngx_http_cache_rocksdb.a'),
-            *libraries, '-pthread', '-o', str(jobs_binary)]
-    if args.sanitize:
-        link += ['-fsanitize=address,undefined']
-    subprocess.run(link, check=True)
+    subprocess.run([*build, 'native-jobs'], check=True)
     jobs_result = subprocess.run([str(jobs_binary)], capture_output=True,
                                  text=True, timeout=120)
     assert jobs_result.returncode == 0, (jobs_result.stdout, jobs_result.stderr)
@@ -145,23 +116,7 @@ if args.backend:
 state_result = None
 if args.state:
     state_binary = root / 'shared-state'
-    state_sources = [repo / 'ngx_http_cache_purge_runtime.c',
-                     repo / 't/ngx_http_cache_purge_state_test.c',
-                     args.nginx / 'src/core/ngx_slab.c',
-                     args.nginx / 'src/core/ngx_shmtx.c',
-                     args.nginx / 'src/core/ngx_string.c',
-                     args.nginx / 'src/core/ngx_hash.c',
-                     args.nginx / 'src/os/unix/ngx_alloc.c']
-    state_backend = []
-    if args.backend:
-        state_backend = ['-DNGX_HTTP_CACHE_PURGE_BACKEND_TEST=1',
-                         str(args.backend / 'libngx_http_cache_purge_index.a'),
-                         str(args.backend / 'libngx_http_cache_rocksdb.a'),
-                         *libraries, '-lstdc++']
-    subprocess.run(compile_command + ['-Wdeclaration-after-statement',
-                   '-Wno-unused-parameter',
-                   *map(str, state_sources), *state_backend, '-pthread',
-                   '-o', str(state_binary)], check=True)
+    subprocess.run([*build, 'shared-state'], check=True)
     state_result = subprocess.run([str(state_binary)], capture_output=True,
                                   text=True, timeout=120)
     assert state_result.returncode == 0, (state_result.stdout, state_result.stderr)
@@ -180,14 +135,16 @@ report = {'status': 'passed', 'checks': checks, 'root': str(root),
           'sources': {name: hashlib.sha256((repo / name).read_bytes()).hexdigest()
                       for name in ('ngx_http_cache_purge_files.c',
                                    'ngx_http_cache_purge.h',
-                                   'ngx_http_cache_purge_component.c',
+                                   'ngx_http_cache_purge_jobs.c',
                                    'ngx_http_cache_purge_internal.h',
                                    'ngx_http_cache_purge_index.c',
                                    'ngx_http_cache_purge_runtime.c',
+                                   'ngx_http_cache_purge_owner.c',
                                    'rocksdb/ngx_http_cache_rocksdb.cc',
                                    't/ngx_http_cache_purge_jobs_test.c',
                                    't/ngx_http_cache_purge_state_test.c',
+                                   't/ngx_http_cache_purge_test_log.c',
                                    't/ngx_http_cache_purge_native_files_test.c',
-                                   't/native_files_runtime.py')}}
+                                   't/Makefile', 't/native_files_runtime.py')}}
 args.output.write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report, indent=2))
