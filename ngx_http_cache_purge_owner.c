@@ -124,7 +124,7 @@ static int ngx_http_cache_purge_owner_check(void *data,
     ngx_http_cache_rocksdb_error_t *error);
 static int ngx_http_cache_purge_owner_file(void *data,
     const ngx_http_cache_purge_entry_t *entry, unsigned action,
-    ngx_http_cache_rocksdb_error_t *error);
+    uint64_t issued, ngx_http_cache_rocksdb_error_t *error);
 static int ngx_http_cache_purge_owner_result(ngx_http_cache_purge_owner_t *o,
     ngx_http_cache_purge_job_t *job);
 static void ngx_http_cache_purge_owner_close(ngx_http_cache_purge_owner_t *o);
@@ -289,7 +289,7 @@ ngx_http_cache_purge_owner_check(void *data,
 static int
 ngx_http_cache_purge_owner_file(void *data,
     const ngx_http_cache_purge_entry_t *entry, unsigned action,
-    ngx_http_cache_rocksdb_error_t *error)
+    uint64_t issued, ngx_http_cache_rocksdb_error_t *error)
 {
     ngx_int_t                           rc;
     ngx_uint_t                          i;
@@ -324,7 +324,11 @@ ngx_http_cache_purge_owner_file(void *data,
 
     rc = ngx_http_cache_purge_native_file(
         name, action == NGX_HTTP_CACHE_PURGE_INVALIDATE,
-        (ngx_file_uniq_t) entry->uniq, &file, o->log);
+        (ngx_file_uniq_t) entry->uniq, issued, &file, o->log);
+
+    if (rc == NGX_DONE) {
+        return NGX_HTTP_CACHE_ROCKSDB_DONE;
+    }
 
     if (rc == NGX_ERROR) {
         error->code = NGX_HTTP_CACHE_ROCKSDB_IO;

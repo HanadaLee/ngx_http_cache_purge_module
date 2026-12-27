@@ -64,13 +64,14 @@ ngx_http_cache_purge_test_main(int argc, char **argv)
         return 0;
     }
 
-    if (argc != 5 || strcmp(argv[1], "apply") != 0) {
+    if ((argc != 5 && argc != 6) || strcmp(argv[1], "apply") != 0) {
         return 2;
     }
 
     ngx_memzero(&log, sizeof(log));
     rc = ngx_http_cache_purge_native_file((u_char *) argv[2], atoi(argv[3]),
                          (ngx_file_uniq_t) strtoull(argv[4], NULL, 10),
+                         argc == 6 ? strtoull(argv[5], NULL, 10) : 0,
                          &result, &log);
 
     printf("{\"rc\":%ld,\"error\":%d,\"inode\":%llu,\"size\":%lld}\n",

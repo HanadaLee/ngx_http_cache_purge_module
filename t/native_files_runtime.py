@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check native Delete/Invalidate without any cache-file metadata writes."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -43,6 +44,12 @@ original = cache.read_bytes()
 assert not os.listxattr(cache)
 checks.append('native fixture has no module attributes')
 
+result = run('apply', cache, 0, inode, 1)
+assert result['rc'] == -4 and result['error'] == 0
+assert cache.exists() and cache.stat().st_ino == inode
+assert cache.read_bytes() == original
+checks.append('issued timestamp preserves a refreshed native cache entry')
+
 result = run('apply', cache, 1, inode)
 assert result['rc'] == 0 and result['inode'] == inode
 assert cache.stat().st_ino == inode
@@ -75,9 +82,17 @@ checks.append('Delete removes the native file; missing files decline')
 for label, data in (('short', original[:8]), ('version', bytes(8) + original[8:])):
     path = root / label
     path.write_bytes(data)
-    assert run('apply', path, 1, 0)['rc'] == -1
+    result = run('apply', path, 1, 0, 1)
+    assert result['rc'] == -1 and result['error'] == errno.EINVAL
     assert path.read_bytes() == data and not os.listxattr(path)
 checks.append('invalid native headers are rejected without writes')
+
+truncated = root / 'truncated-delete'
+truncated.write_bytes(original[:8])
+result = run('apply', truncated, 0, 0, 1)
+assert result['rc'] == 0 and result['error'] == 0
+assert not truncated.exists()
+checks.append('Delete removes a truncated file after issued-header inspection')
 
 target = root / 'target'
 run('create', target)

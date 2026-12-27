@@ -232,11 +232,12 @@ typedef struct {
 /*
  * Apply one native file operation and arrange its native-node update.
  * NOT_FOUND means absent; CONFLICT means a replaced file was preserved.
+ * DONE preserves a refreshed entry.
  * Other errors leave this entry pending for a later background retry.
  */
 typedef int (*ngx_http_cache_purge_apply_pt)(void *data,
     const ngx_http_cache_purge_entry_t *entry, unsigned action,
-    ngx_http_cache_rocksdb_error_t *error);
+    uint64_t issued, ngx_http_cache_rocksdb_error_t *error);
 
 int ngx_http_cache_purge_jobs_open(ngx_http_cache_rocksdb_t *store,
     ngx_http_cache_purge_catalog_t *catalog, ngx_log_t *log,

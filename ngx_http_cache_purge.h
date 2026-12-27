@@ -23,7 +23,8 @@ typedef struct {
 /* Background-only native file operations. No module metadata is stored. */
 ngx_int_t ngx_http_cache_purge_native_file(u_char *name,
     ngx_uint_t invalidate, ngx_file_uniq_t expected,
-    ngx_http_cache_purge_native_file_t *result, ngx_log_t *log);
+    uint64_t issued, ngx_http_cache_purge_native_file_t *result,
+    ngx_log_t *log);
 
 typedef enum {
     NGX_HTTP_CACHE_PURGE_NODE_READ = 0,

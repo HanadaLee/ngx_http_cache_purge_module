@@ -286,7 +286,7 @@ ngx_http_cache_purge_probe_handler(ngx_http_request_t *r)
     *ngx_hex_dump(p, key, NGX_HTTP_CACHE_KEY_LEN) = '\0';
     ngx_create_hashed_filename(cache->path, name, length);
 
-    rc = ngx_http_cache_purge_native_file(name, invalidate, 0, &result,
+    rc = ngx_http_cache_purge_native_file(name, invalidate, 0, 0, &result,
                                           r->connection->log);
 
     if (rc == NGX_OK) {

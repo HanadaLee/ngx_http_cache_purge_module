@@ -146,21 +146,21 @@ ngx_http_cache_purge_native_node(ngx_http_file_cache_t *cache,
 /* These operations run in the background executor, never on a cache HIT. */
 ngx_int_t
 ngx_http_cache_purge_native_file(u_char *name, ngx_uint_t invalidate,
-    ngx_file_uniq_t expected, ngx_http_cache_purge_native_file_t *result,
-    ngx_log_t *log)
+    ngx_file_uniq_t expected, uint64_t issued,
+    ngx_http_cache_purge_native_file_t *result, ngx_log_t *log)
 {
     size_t                        size;
     time_t                        expired;
     u_char                       *p;
     ssize_t                       n;
-    ngx_file_t                    file;
-    ngx_err_t                     err;
     ngx_int_t                     rc, mode;
-    ngx_file_info_t               info;
+    ngx_file_t                    file;
+    ngx_file_info_t               info, link_info;
     ngx_http_file_cache_header_t  header;
 
     ngx_memzero(result, sizeof(*result));
     ngx_memzero(&file, sizeof(ngx_file_t));
+    file.fd = NGX_INVALID_FILE;
     file.name.data = name;
     file.name.len = ngx_strlen(name);
     file.log = log;
@@ -176,15 +176,16 @@ ngx_http_cache_purge_native_file(u_char *name, ngx_uint_t invalidate,
     }
 
     rc = NGX_ERROR;
-    err = 0;
 
     if (ngx_fd_info(file.fd, &info) == NGX_FILE_ERROR) {
-        err = ngx_errno;
+        result->error = ngx_errno;
+        rc = NGX_ERROR;
         goto done;
     }
 
     if (!ngx_is_file(&info)) {
-        err = NGX_EINVAL;
+        result->error = NGX_EINVAL;
+        rc = NGX_ERROR;
         goto done;
     }
 
@@ -192,69 +193,118 @@ ngx_http_cache_purge_native_file(u_char *name, ngx_uint_t invalidate,
     result->size = ngx_file_fs_size(&info);
 
     if (expected != 0 && expected != result->uniq) {
+        result->error = 0;
+        rc = NGX_DECLINED;
+        goto done;
+    }
+
+    if (invalidate || issued != 0) {
+        p = (u_char *) &header;
+        size = 0;
+
+        while (size != sizeof(ngx_http_file_cache_header_t)) {
+            n = ngx_read_file(&file, p + size,
+                              sizeof(ngx_http_file_cache_header_t) - size,
+                              (off_t) size);
+
+            if (n > 0) {
+                size += n;
+                continue;
+            }
+
+            if (n < 0 && ngx_errno == NGX_EINTR) {
+                continue;
+            }
+
+            if (n < 0) {
+                result->error = ngx_errno;
+                rc = NGX_ERROR;
+                goto done;
+            }
+
+            if (invalidate) {
+                result->error = NGX_EINVAL;
+                rc = NGX_ERROR;
+                goto done;
+            }
+
+            result->error = 0;
+            rc = NGX_OK;
+            goto check_path;
+        }
+
+        if (header.version != NGX_HTTP_CACHE_VERSION
+            || header.header_start < sizeof(ngx_http_file_cache_header_t)
+            || header.body_start < header.header_start
+            || (off_t) header.body_start > ngx_file_size(&info))
+        {
+            if (invalidate) {
+                result->error = NGX_EINVAL;
+                rc = NGX_ERROR;
+                goto done;
+            }
+
+            result->error = 0;
+            rc = NGX_OK;
+            goto check_path;
+        }
+
+        if (issued != 0 && header.date >= 0
+            && (uint64_t) header.date >= issued)
+        {
+            rc = NGX_DONE;
+            goto done;
+        }
+    }
+
+check_path:
+
+    if (ngx_link_info(name, &link_info) == NGX_FILE_ERROR) {
+        result->error = ngx_errno;
+        rc = result->error == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+        goto done;
+    }
+
+    if (!ngx_is_file(&link_info) || link_info.st_dev != info.st_dev
+        || ngx_file_uniq(&link_info) != result->uniq)
+    {
+        result->error = 0;
         rc = NGX_DECLINED;
         goto done;
     }
 
     if (!invalidate) {
         if (ngx_delete_file(name) == NGX_FILE_ERROR) {
-            err = ngx_errno;
-            rc = err == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
-
-        } else {
-            rc = NGX_OK;
+            result->error = ngx_errno;
+            rc = result->error == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+            goto done;
         }
 
-        goto done;
-    }
-
-    p = (u_char *) &header;
-    size = 0;
-
-    while (size != sizeof(header)) {
-        n = ngx_read_file(&file, p + size, sizeof(header) - size,
-                          (off_t) size);
-
-        if (n > 0) {
-            size += n;
-            continue;
-        }
-
-        if (n < 0 && ngx_errno == NGX_EINTR) {
-            continue;
-        }
-
-        err = n < 0 ? ngx_errno : NGX_EINVAL;
-        goto done;
-    }
-
-    if (header.version != NGX_HTTP_CACHE_VERSION
-        || header.header_start < sizeof(header)
-        || header.body_start < header.header_start
-        || (off_t) header.body_start > ngx_file_size(&info))
-    {
-        err = NGX_EINVAL;
+        result->error = 0;
+        rc = NGX_OK;
         goto done;
     }
 
     expired = 0;
-    n = ngx_write_file(&file, (u_char *) &expired, sizeof(expired),
+    n = ngx_write_file(&file, (u_char *) &expired, sizeof(time_t),
                        offsetof(ngx_http_file_cache_header_t, valid_sec));
-    if (n != sizeof(expired)) {
-        err = n == NGX_ERROR ? ngx_errno : NGX_EIO;
+    if (n != sizeof(time_t)) {
+        result->error = n == NGX_ERROR ? ngx_errno : NGX_EIO;
+        rc = NGX_ERROR;
         goto done;
     }
 
+    result->error = 0;
     rc = NGX_OK;
 
 done:
 
-    if (ngx_close_file(file.fd) == NGX_FILE_ERROR && err == 0 && rc == NGX_OK) {
-        err = ngx_errno;
+    if (file.fd != NGX_INVALID_FILE
+        && ngx_close_file(file.fd) == NGX_FILE_ERROR && rc == NGX_OK)
+    {
+        result->error = ngx_errno;
         rc = NGX_ERROR;
     }
-
-    result->error = err;
 
     return rc;
 }

@@ -20,7 +20,7 @@ static ngx_http_cache_rocksdb_bytes_t ngx_http_cache_purge_text(
     const char *text);
 static int ngx_http_cache_purge_apply(void *data,
     const ngx_http_cache_purge_entry_t *entry, unsigned action,
-    ngx_http_cache_rocksdb_error_t *error);
+    uint64_t issued, ngx_http_cache_rocksdb_error_t *error);
 static void ngx_http_cache_purge_entry(ngx_http_cache_purge_entry_t *entry,
     unsigned number, const char *root);
 static ngx_http_cache_purge_job_t ngx_http_cache_purge_job(unsigned id,
@@ -69,7 +69,7 @@ ngx_http_cache_purge_text(const char *text)
 static int
 ngx_http_cache_purge_apply(void *data,
     const ngx_http_cache_purge_entry_t *entry, unsigned action,
-    ngx_http_cache_rocksdb_error_t *error)
+    uint64_t issued, ngx_http_cache_rocksdb_error_t *error)
 {
     unsigned                      number;
     ngx_http_cache_purge_test_t  *test;
@@ -90,6 +90,7 @@ ngx_http_cache_purge_apply(void *data,
     }
 
     ngx_expect(action <= NGX_HTTP_CACHE_PURGE_INVALIDATE);
+    ngx_expect(issued == 0 || entry->created < issued);
 
     if (number == test->failure) {
         error->code = NGX_HTTP_CACHE_ROCKSDB_IO;
@@ -113,7 +114,11 @@ ngx_http_cache_purge_apply(void *data,
     ngx_memzero(&log, sizeof(log));
     rc = ngx_http_cache_purge_native_file((u_char *) name,
                         action == NGX_HTTP_CACHE_PURGE_INVALIDATE,
-                        entry->uniq, &result, &log);
+                        entry->uniq, issued, &result, &log);
+
+    if (rc == NGX_DONE) {
+        return NGX_HTTP_CACHE_ROCKSDB_DONE;
+    }
 
     if (rc == NGX_DECLINED) {
         return result.error == NGX_ENOENT ? NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND :
@@ -485,7 +490,7 @@ ngx_http_cache_purge_test_main(void)
         ngx_http_cache_purge_entry(&entry, i, root);
         entry.url = ngx_http_cache_purge_text("http://a.test/retained/a");
         ngx_expect(ngx_http_cache_purge_apply(
-                       &test, &entry, NGX_HTTP_CACHE_PURGE_DELETE, &error)
+                       &test, &entry, NGX_HTTP_CACHE_PURGE_DELETE, 0, &error)
                    == 0);
         ngx_expect(ngx_http_cache_purge_catalog_put(catalog, &entry, &error)
                    == 0);

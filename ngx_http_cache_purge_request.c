@@ -70,6 +70,8 @@ typedef struct {
     ngx_http_cache_purge_match_t     known;
     ngx_output_chain_filter_pt       send;
     void                            *send_data;
+    ngx_http_upstream_t             *upstream;
+    ngx_http_upstream_state_t       *attempt;
     ngx_chain_t                     *body;
     ngx_chain_t                     *pending;
     ngx_buf_t                       *header;
@@ -888,6 +890,7 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
         }
 
         ctx->lookup = NGX_HTTP_CACHE_PURGE_LOOKUP_ACTIVE;
+        ctx->upstream = r->upstream;
         ctx->body = r->upstream->request_bufs;
         ctx->deadline = ngx_current_msec + NGX_HTTP_CACHE_PURGE_TIMEOUT;
         ctx->event.handler = ngx_http_cache_purge_lookup_handler;
@@ -919,14 +922,35 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
 static void
 ngx_http_cache_purge_lookup_handler(ngx_event_t *event)
 {
-    ngx_http_cache_purge_ctx_t        *ctx = event->data;
     int                                result;
     ngx_int_t                          rc;
     ngx_connection_t                  *connection;
+    ngx_http_request_t                *r;
+    ngx_http_upstream_t               *u;
+    ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_main_conf_t  *main;
 
-    main = ngx_http_get_module_main_conf(ctx->request,
-                                         ngx_http_cache_purge_module);
+    ctx = event->data;
+    if (ctx->lookup != NGX_HTTP_CACHE_PURGE_LOOKUP_ACTIVE) {
+        return;
+    }
+
+    r = ctx->request;
+    u = r->upstream;
+    main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+
+    if (r->done || r->main->terminated || u == NULL || u != ctx->upstream
+        || ngx_http_get_module_ctx(r, ngx_http_cache_purge_module) != ctx
+        || u->cleanup == NULL || u->output.filter_ctx != ctx
+        || u->output.output_filter != ngx_http_cache_purge_send_filter)
+    {
+        ngx_http_cache_purge_state_detach(&main->state, &ctx->message);
+        ctx->lookup = NGX_HTTP_CACHE_PURGE_LOOKUP_DONE;
+        ctx->lookup_error = 1;
+
+        return;
+    }
+
     rc = ngx_http_cache_purge_state_poll(&main->state, &ctx->message, &result,
                                          &ctx->known);
 
@@ -940,9 +964,19 @@ ngx_http_cache_purge_lookup_handler(ngx_event_t *event)
 
     ctx->lookup = NGX_HTTP_CACHE_PURGE_LOOKUP_DONE;
     ctx->lookup_error = rc != NGX_OK || result != 0;
-    connection = ctx->request->upstream->peer.connection;
 
-    if (connection != NULL) {
+    if (ctx->message != NULL) {
+        ngx_http_cache_purge_state_detach(&main->state, &ctx->message);
+    }
+
+    /* Only wake the attempt that actually stopped in the send filter. */
+    connection = u->peer.connection;
+
+    if (ctx->attempt != NULL && ctx->attempt == u->state
+        && u->request_body_blocked && connection != NULL
+        && connection->data == r && !connection->write->posted
+        && !connection->write->closed)
+    {
         ngx_post_event(connection->write, &ngx_posted_events);
     }
 }
@@ -952,15 +986,27 @@ ngx_http_cache_purge_lookup_handler(ngx_event_t *event)
 static ngx_int_t
 ngx_http_cache_purge_send_filter(void *data, ngx_chain_t *in)
 {
-    ngx_http_cache_purge_ctx_t        *ctx = data;
-
+    ngx_chain_t                       *pending, *request;
     ngx_http_request_t                *r;
     ngx_http_upstream_t               *u;
-    ngx_output_chain_filter_pt         send;
+    ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_main_conf_t  *main;
 
+    ctx = data;
     r = ctx->request;
     u = r->upstream;
+
+    if (u == NULL || u != ctx->upstream
+        || ngx_http_get_module_ctx(r, ngx_http_cache_purge_module) != ctx)
+    {
+        return NGX_ERROR;
+    }
+
+    /* Upstream rewinds request_bufs and allocates a state for each try. */
+    if (ctx->attempt != u->state) {
+        ctx->attempt = u->state;
+        ctx->pending = NULL;
+    }
 
     if (ngx_chain_add_copy(r->pool, &ctx->pending, in) != NGX_OK) {
         return NGX_ERROR;
@@ -975,6 +1021,7 @@ ngx_http_cache_purge_send_filter(void *data, ngx_chain_t *in)
     }
 
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    request = u->request_bufs;
     u->output.output_filter = ctx->send;
     u->output.filter_ctx = ctx->send_data;
     u->request_bufs = ctx->body;
@@ -995,14 +1042,19 @@ ngx_http_cache_purge_send_filter(void *data, ngx_chain_t *in)
     }
 
     if (main->upstream[NGX_HTTP_CACHE_PURGE_PROXY].create(r) != NGX_OK) {
+        u->request_bufs = request;
+        u->output.output_filter = ngx_http_cache_purge_send_filter;
+        u->output.filter_ctx = ctx;
+
         return NGX_ERROR;
     }
 
     /* The original header buffer is still owned by the unsent output chain. */
     *ctx->header = *u->request_bufs->buf;
-    send = u->output.output_filter;
+    pending = ctx->pending;
+    ctx->pending = NULL;
 
-    return send(u->output.filter_ctx, ctx->pending);
+    return u->output.output_filter(u->output.filter_ctx, pending);
 }
 
 

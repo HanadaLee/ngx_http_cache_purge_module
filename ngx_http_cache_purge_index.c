@@ -120,6 +120,8 @@ static int ngx_http_cache_purge_catalog_load(ngx_http_cache_purge_catalog_t *c,
 static int ngx_http_cache_purge_catalog_delete(
     ngx_http_cache_purge_catalog_t *c, const unsigned char id[24],
     ngx_http_cache_purge_bytes_t key, ngx_http_cache_purge_row_t *row);
+static ngx_uint_t ngx_http_cache_purge_scan_matches(
+    ngx_http_cache_purge_bytes_t after, ngx_http_cache_purge_bytes_t prefix);
 static int ngx_http_cache_purge_scan_inner(ngx_http_cache_purge_scan_t *scan,
     uint64_t url, ngx_http_cache_purge_bytes_t after,
     ngx_http_cache_rocksdb_error_t *error);
@@ -1485,23 +1487,30 @@ ngx_http_cache_purge_catalog_collect(ngx_http_cache_purge_catalog_t *c,
 }
 
 
+/* A dictionary entry can be recreated between two job steps. */
+static ngx_uint_t
+ngx_http_cache_purge_scan_matches(ngx_http_cache_purge_bytes_t after,
+    ngx_http_cache_purge_bytes_t prefix)
+{
+    return after.len >= prefix.len
+           && ngx_memcmp(after.data, prefix.data, prefix.len) == 0;
+}
+
+
 static int
 ngx_http_cache_purge_scan_inner(ngx_http_cache_purge_scan_t *scan,
     uint64_t url, ngx_http_cache_purge_bytes_t after,
     ngx_http_cache_rocksdb_error_t *error)
 {
-    ngx_http_cache_purge_bytes_t  prefix;
     unsigned char                 raw[9];
+    ngx_http_cache_purge_bytes_t  prefix;
 
     raw[0] = 'A';
     ngx_http_cache_purge_write_uint(raw + 1, url, 8);
     prefix.data = raw;
     prefix.len = sizeof(raw);
 
-    if (after.len != 0
-        && (after.len < sizeof(raw)
-            || ngx_memcmp(after.data, raw, sizeof(raw)) != 0))
-    {
+    if (!ngx_http_cache_purge_scan_matches(after, prefix)) {
         after = ngx_http_cache_purge_empty;
     }
 
@@ -1515,8 +1524,8 @@ static int
 ngx_http_cache_purge_scan_tag(ngx_http_cache_purge_scan_t *scan,
     ngx_http_cache_purge_bytes_t after, ngx_http_cache_rocksdb_error_t *error)
 {
-    ngx_http_cache_purge_bytes_t  prefix;
     unsigned char                 raw[17];
+    ngx_http_cache_purge_bytes_t  prefix;
 
     while (scan->tag_index < scan->tag_count
            && scan->tags[scan->tag_index] == 0)
@@ -1542,6 +1551,10 @@ ngx_http_cache_purge_scan_tag(ngx_http_cache_purge_scan_t *scan,
     prefix.data = raw;
     prefix.len = sizeof(raw);
 
+    if (!ngx_http_cache_purge_scan_matches(after, prefix)) {
+        after = ngx_http_cache_purge_empty;
+    }
+
     return ngx_http_cache_rocksdb_cursor_open(
         scan->catalog->store, NGX_HTTP_CACHE_ROCKSDB_TAG, prefix, after,
         &scan->inner, error);
@@ -1557,9 +1570,9 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
     int                           rc;
     size_t                        length, i, maximum;
     uint64_t                      first, second, namespace_id;
+    unsigned char                 raw[17];
     ngx_http_cache_purge_scan_t  *scan;
     ngx_http_cache_purge_bytes_t  prefix, value, outer, inner;
-    unsigned char                 raw[17];
     ngx_http_cache_purge_bytes_t  tags[NGX_HTTP_CACHE_PURGE_TAG_SELECT];
 
     *out = NULL;
@@ -1641,6 +1654,10 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
             goto failed;
         }
 
+        if (!ngx_http_cache_purge_scan_matches(outer, prefix)) {
+            outer = inner = ngx_http_cache_purge_empty;
+        }
+
         rc = ngx_http_cache_rocksdb_cursor_open(c->store, scan->cf, prefix,
                                                 outer, &scan->outer, error);
 
@@ -1658,6 +1675,7 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
                 first = ngx_http_cache_purge_read_uint(value.data, 8);
                 rc =
                     ngx_http_cache_purge_scan_inner(scan, first, inner, error);
+
             } else if (value.data != NULL) {
                 rc = NGX_HTTP_CACHE_ROCKSDB_CORRUPT;
             }
@@ -1744,6 +1762,11 @@ ngx_http_cache_purge_scan_open(ngx_http_cache_purge_catalog_t *c,
 
     prefix.data = raw;
     prefix.len = length;
+
+    if (!ngx_http_cache_purge_scan_matches(inner, prefix)) {
+        inner = ngx_http_cache_purge_empty;
+    }
+
     rc = ngx_http_cache_rocksdb_cursor_open(c->store, scan->cf, prefix, inner,
                                             &scan->inner, error);
 

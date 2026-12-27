@@ -400,6 +400,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
 {
     int                             rc, result, applied;
     size_t                          i;
+    ngx_uint_t                      changed;
     ngx_http_cache_purge_scan_t    *scan;
     ngx_http_cache_purge_entry_t    entry;
     ngx_http_cache_rocksdb_bytes_t  bookmark;
@@ -420,6 +421,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
     }
 
     job->bookmark.data = jobs->token;
+    changed = job->error != 0;
     job->error = 0;
     scan = NULL;
     result = ngx_http_cache_purge_scan_open(
@@ -437,6 +439,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
         if (result == NGX_HTTP_CACHE_ROCKSDB_DONE) {
             job->done = 1;
             job->bookmark.len = 0;
+            changed = 1;
             result = 0;
             break;
         }
@@ -450,6 +453,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
             bookmark = ngx_http_cache_purge_scan_bookmark(scan);
             ngx_memcpy(jobs->token, bookmark.data, bookmark.len);
             job->bookmark.len = bookmark.len;
+            changed = 1;
             result = 0;
             break;
         }
@@ -475,16 +479,19 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
             job->skipped++;
 
         } else {
-            applied = apply(data, &entry, job->action, error);
+            applied = apply(data, &entry, job->action, job->issued, error);
 
             if (applied != 0 && applied != NGX_HTTP_CACHE_ROCKSDB_NOT_FOUND
-                && applied != NGX_HTTP_CACHE_ROCKSDB_CONFLICT)
+                && applied != NGX_HTTP_CACHE_ROCKSDB_CONFLICT
+                && applied != NGX_HTTP_CACHE_ROCKSDB_DONE)
             {
                 result = applied;
                 break;
             }
 
-            if (job->action == NGX_HTTP_CACHE_PURGE_DELETE || applied != 0) {
+            if (applied != NGX_HTTP_CACHE_ROCKSDB_DONE
+                && (job->action == NGX_HTTP_CACHE_PURGE_DELETE || applied != 0))
+            {
                 if (applied != NGX_HTTP_CACHE_ROCKSDB_CONFLICT
                     && job->retain_until > now)
                 {
@@ -508,6 +515,7 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
             }
         }
 
+        changed = 1;
         job->visited++;
         bookmark = ngx_http_cache_purge_scan_bookmark(scan);
         ngx_memcpy(jobs->token, bookmark.data, bookmark.len);
@@ -519,10 +527,15 @@ ngx_http_cache_purge_job_step(ngx_http_cache_purge_jobs_t *jobs,
 
     if (result != 0) {
         job->error = (uint32_t) result;
+        changed = 1;
 
         if (error != NULL) {
             saved = *error;
         }
+    }
+
+    if (!changed) {
+        return result;
     }
 
     rc = ngx_http_cache_purge_job_save(jobs, job, job->done, error);
