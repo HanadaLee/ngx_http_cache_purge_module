@@ -16,11 +16,11 @@ case "${NGINX_VARIANT:-nginx}" in
         ;;
     nginx-ext)
         [[ "$NGINX_VERSION" == 1.31.11 ]]
-        revision=b6594697cd2c144824ab899035d9c341c79eff4f
+        revision=bfd778b4974409deca0a980589c6325bab7162a0
         source="https://git.hanada.info/hanada/nginx-ext/-/archive/$revision/nginx-ext-$revision.tar.gz"
         for dependency in \
             ngx_expr_module:0152e4eefcc668ea45bf31e826b35a9e81aca017 \
-            ngx_http_proxy_filter_module:0ea7f9ee578d6f0dec3b6315494d9ffdaad3fc1a
+            ngx_http_proxy_filter_module:22f664aef6937d01f78c6aa81208ce875850f10d
         do
             name="${dependency%%:*}"
             commit="${dependency#*:}"
