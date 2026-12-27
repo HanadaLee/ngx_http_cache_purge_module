@@ -1,6 +1,8 @@
+diff --git a/src/http/ngx_http_file_cache.c b/src/http/ngx_http_file_cache.c
+index a4620b6..f3e68eb 100644
 --- a/src/http/ngx_http_file_cache.c
 +++ b/src/http/ngx_http_file_cache.c
-@@ -318,7 +318,15 @@
+@@ -618,7 +618,15 @@ ngx_http_file_cache_open(ngx_http_request_t *r)
      if (rc == NGX_OK) {
  
          if (c->error) {
@@ -16,7 +18,7 @@
          }
  
          c->temp_file = 1;
-@@ -673,7 +681,11 @@
+@@ -1368,7 +1376,11 @@ ngx_http_file_cache_read(ngx_http_request_t *r, ngx_http_cache_t *c)
  
      now = ngx_time();
  
@@ -27,22 +29,24 @@
 +#endif
          c->stale_updating = c->valid_sec + c->updating_sec >= now;
          c->stale_error = c->valid_sec + c->error_sec >= now;
- 
-@@ -1350,6 +1362,11 @@
-     h->date = c->date;
+ #if (NGX_EXT)
+@@ -2116,6 +2128,11 @@ ngx_http_file_cache_set_header(ngx_http_request_t *r, u_char *buf)
      h->crc32 = c->crc32;
      h->valid_msec = (u_short) c->valid_msec;
-+
+ 
 +#if (NGX_HTTP_CACHE_PURGE_CORE)
 +    /* A new cache entity no longer inherits the old purge requirement. */
 +    c->purged = 0;
 +#endif
- 
++
  #if (NGX_EXT)
      /*
+      * Keep the cache header layout and version unchanged: only the on-disk
+diff --git a/src/http/ngx_http_upstream.c b/src/http/ngx_http_upstream.c
+index 6d5638e..b08cfb1 100644
 --- a/src/http/ngx_http_upstream.c
 +++ b/src/http/ngx_http_upstream.c
-@@ -1350,6 +1350,12 @@
+@@ -1531,6 +1531,12 @@ ngx_http_upstream_cache(ngx_http_request_t *r, ngx_http_upstream_t *u)
  
      case NGX_HTTP_CACHE_STALE:
  
@@ -55,7 +59,7 @@
  #if (NGX_EXT)
  #if (NGX_EXPR)
          stale = ngx_http_upstream_get_bitmask(r,
-@@ -1388,6 +1394,13 @@
+@@ -1569,6 +1575,13 @@ ngx_http_upstream_cache(ngx_http_request_t *r, ngx_http_upstream_t *u)
  
      case NGX_HTTP_CACHE_UPDATING:
  
@@ -69,7 +73,7 @@
  #if (NGX_EXT)
  #if (NGX_EXPR)
          stale = ngx_http_upstream_get_bitmask(r,
-@@ -3537,6 +3550,9 @@
+@@ -3887,6 +3900,9 @@ ngx_http_upstream_test_next(ngx_http_request_t *r, ngx_http_upstream_t *u)
  #if (NGX_HTTP_CACHE)
  
          if (u->cache_status == NGX_HTTP_CACHE_EXPIRED
@@ -77,22 +81,22 @@
 +            && !r->cache->purged
 +#endif
  #if (NGX_EXT)
-             && !r->cache->must_revalidate
+             && !r->cache->stale_must_revalidate
  #endif
-@@ -3638,6 +3654,12 @@
-             r->cache->error_sec = error;
+@@ -4004,6 +4020,12 @@ ngx_http_upstream_test_next(ngx_http_request_t *r, ngx_http_upstream_t *u)
  
              r->cache->date = now;
-+
+ 
 +#if (NGX_HTTP_CACHE_PURGE_CORE)
 +            if (rc == NGX_OK || rc == NGX_AGAIN) {
 +                r->cache->purged = 0;
 +            }
 +#endif
- 
++
              ngx_http_file_cache_update_header(r);
          }
-@@ -5723,6 +5745,9 @@
+ 
+@@ -6118,6 +6140,9 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
  #endif
  
          if (u->cache_status == NGX_HTTP_CACHE_EXPIRED
@@ -100,5 +104,5 @@
 +            && !r->cache->purged
 +#endif
  #if (NGX_EXT)
-             && !r->cache->must_revalidate
+             && !r->cache->stale_must_revalidate
  #endif

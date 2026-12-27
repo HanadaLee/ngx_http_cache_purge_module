@@ -41,8 +41,12 @@ sh "$repo/t/download.sh" "$source" "$TEST_SOURCE_DIR/nginx.tar.gz"
 tar --no-same-owner -xzf "$TEST_SOURCE_DIR/nginx.tar.gz" --strip-components=1 -C "$TEST_SOURCE_DIR/nginx"
 if [[ "${NGINX_VARIANT:-nginx}" != nginx ]]; then
     if [[ "$NGINX_VARIANT" == nginx-ext ]]; then
+        patch_file="$TEST_SOURCE_DIR/ngx_http_proxy_filter_module/patches/nginx-ext-1.31.9+.patch"
+        if [[ ! -f "$patch_file" ]]; then
+            patch_file="$TEST_SOURCE_DIR/ngx_http_proxy_filter_module/patches/nginx-request-builder-1.31.9+.patch"
+        fi
         patch --batch --forward --fuzz=0 -d "$TEST_SOURCE_DIR/nginx" -p1 \
-            < "$TEST_SOURCE_DIR/ngx_http_proxy_filter_module/patches/nginx-request-builder-1.31.9+.patch"
+            < "$patch_file"
     else
         [[ "$NGINX_VERSION" == 1.31.8 ]]
     fi
