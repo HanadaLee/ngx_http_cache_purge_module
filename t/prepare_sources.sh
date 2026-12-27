@@ -16,7 +16,7 @@ case "${NGINX_VARIANT:-nginx}" in
         ;;
     nginx-ext)
         [[ "$NGINX_VERSION" == 1.31.11 ]]
-        revision=fe54605bc77e5be18220d352e7e587ce75dd8373
+        revision=b6594697cd2c144824ab899035d9c341c79eff4f
         source="https://git.hanada.info/hanada/nginx-ext/-/archive/$revision/nginx-ext-$revision.tar.gz"
         for dependency in \
             ngx_expr_module:0152e4eefcc668ea45bf31e826b35a9e81aca017 \
