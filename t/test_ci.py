@@ -35,7 +35,7 @@ class WorkflowContract(unittest.TestCase):
                 self.assertEqual(values['run'], 'true')
                 for core in ('nginx', 'nginx-patched', 'nginx-ext'):
                     entries = [entry for entry in matrix if entry['core'] == core
-                               and entry['nginx'] == ('1.31.10' if core == 'nginx-ext' else '1.31.8')]
+                               and entry['nginx'] == ('1.31.11' if core == 'nginx-ext' else '1.31.8')]
                     expected = {(False, 'gcc'), (True, 'gcc')}
                     if full == 'true':
                         expected.add((False, 'clang'))
