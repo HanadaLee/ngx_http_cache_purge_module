@@ -160,7 +160,6 @@ ngx_http_cache_purge_native_file(u_char *name, ngx_uint_t invalidate,
 
     ngx_memzero(result, sizeof(*result));
     ngx_memzero(&file, sizeof(ngx_file_t));
-    file.fd = NGX_INVALID_FILE;
     file.name.data = name;
     file.name.len = ngx_strlen(name);
     file.log = log;
